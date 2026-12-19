@@ -35,24 +35,48 @@ class Boundary:
         assert not wire["store"]
         assert "previous_response_id" not in wire
         assert all(c["why"] not in str(payload) for c in self.material["cards"])
-        by_action = {row["text"]: row["id"] for row in self.material["cards"]}
-        assert self.material["order"] == [
-            by_action[c["action"]] for c in payload["cards"]
-        ]
-        assert all(
-            set(c) == {"when", "unless", "action", "id"} for c in payload["cards"]
-        )
-        answer = dict(self.material["predictions"][self.case])
-        records = {x["id"]: x for x in answer["checks"]}
-        answer["checks"] = [
-            records.get(
-                card["id"],
-                dict(
-                    id=card["id"], match="irrelevant", quote="", exception_evidence=""
-                ),
+        if "inventory" in self.material:
+            order = self.material["order"]
+            consider = [str(k) for k in self.material["inventory"][self.case]]
+            by_condition = {c["when"]: c["id"] for c in self.material["cards"]}
+            observed = [by_condition[c["when"]] for c in payload["cards"]]
+            if "consider" in wire["text"]["format"]["schema"]["properties"]:
+                assert observed == order
+                assert all(set(c) == {"when", "unless", "id"} for c in payload["cards"])
+                answer = dict(
+                    thread="new",
+                    consider=consider,
+                    unrelated=[
+                        c["id"] for c in payload["cards"] if c["id"] not in consider
+                    ],
+                )
+            else:
+                assert observed == [
+                    k for i, k in enumerate(order, 1) if str(i) in consider
+                ]
+                answer = self.material["predictions"][self.case]
+        else:
+            by_action = {row["text"]: row["id"] for row in self.material["cards"]}
+            assert self.material["order"] == [
+                by_action[c["action"]] for c in payload["cards"]
+            ]
+            assert all(
+                set(c) == {"when", "unless", "action", "id"} for c in payload["cards"]
             )
-            for card in payload["cards"]
-        ]
+            answer = dict(self.material["predictions"][self.case])
+            records = {x["id"]: x for x in answer["checks"]}
+            answer["checks"] = [
+                records.get(
+                    card["id"],
+                    dict(
+                        id=card["id"],
+                        match="irrelevant",
+                        quote="",
+                        exception_evidence="",
+                    ),
+                )
+                for card in payload["cards"]
+            ]
         self.calls += 1
         return httpx.Response(
             200,
@@ -104,10 +128,11 @@ def setup(settings, provider, material):
         return mem.generation
 
 
-def run(home, *, live_model=None, cases=None):
+def run(home, *, live_model=None, cases=None, wide=False):
     if not __debug__:
         raise ValueError("Assertions must be enabled")
-    material = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    fixture = FIXTURE.with_name("large-project.json") if wide else FIXTURE
+    material = json.loads(fixture.read_text(encoding="utf-8"))
     cfg = initialize(
         dict(
             version=1,
@@ -176,7 +201,14 @@ def run(home, *, live_model=None, cases=None):
                     mode="live", **counts, errors=disagreement, stopped="unanswered"
                 )
     if not live_model:
-        assert wire.calls == counts["turns"]
+        expected_calls = counts["turns"]
+        if wide:
+            expected_calls += sum(
+                bool(material["inventory"][r["id"] + "-0"])
+                for r in material["requests"][:cases]
+            )
+        assert wire.calls == expected_calls
+        counts["recorded_steps"] = wire.calls
     return dict(
         mode="live" if live_model else "recorded", **counts, errors=disagreement
     )
@@ -191,18 +223,29 @@ def main():
     parser.add_argument(
         "--cases", type=int, help="Limit the number of separate cases, up to 36"
     )
+    parser.add_argument(
+        "--wide",
+        action="store_true",
+        help="Use the separate 48-judgment, 24-case project",
+    )
     args = parser.parse_args()
+    limit = 24 if args.wide else 36
     if (
         args.live_model
         and not args.cases
         or args.cases is not None
-        and not 1 <= args.cases <= 36
+        and not 1 <= args.cases <= limit
     ):
         parser.error(
-            "Choose --cases 1 ... 36. Each case contains one or two API requests."
+            f"Choose --cases 1 ... {limit}. Each case can use up to two API requests."
         )
     with tempfile.TemporaryDirectory() as directory:
-        report = run(Path(directory), live_model=args.live_model, cases=args.cases)
+        report = run(
+            Path(directory),
+            live_model=args.live_model,
+            cases=args.cases,
+            wide=args.wide,
+        )
     print(json.dumps(report, indent=2))
     return int(bool(report["errors"]))
 
