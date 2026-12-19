@@ -76,7 +76,9 @@ def probe(home, seconds, interval):
         return runtime.local("确认 " + code[1])
 
     result = confirm("教我 采集器断联 | PRIVATE-DO | PRIVATE-WHY")
-    family = re.search("tw-[a-f0-9]+", result)[0]
+    found = re.search("tw-[a-f0-9]+", result)
+    assert found, result
+    family = found[0]
 
     def publish():
         assert "已按预览" in confirm(

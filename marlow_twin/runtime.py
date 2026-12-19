@@ -54,6 +54,8 @@ class Runtime:
             yield memory
 
     def _complete(self, turn, **kwargs):
+        if self.provider is None and self.settings.model == "offline":
+            raise ProviderError("offline")
         model = self.provider or Responses(
             self.settings.model, os.environ.get("MARLOW_TWIN_API_KEY", "")
         )
@@ -234,7 +236,9 @@ class Runtime:
                 result = plan.infer()
             except ProviderError as exc:
                 error = (
-                    "模型尚未配置。请在档案里设置 MARLOW_TWIN_API_KEY。"
+                    "本机离线模式。可发「教我 条件 | 做法 | 原因」。使用模型请先配置 twin.json 中的 model 和独立密钥。"
+                    if t.owner and exc.code == "offline"
+                    else "模型尚未配置。请在档案里设置 MARLOW_TWIN_API_KEY。"
                     if t.owner and exc.code == "config"
                     else "模型暂不可用，请稍后重试。"
                 )
