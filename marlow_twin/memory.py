@@ -45,6 +45,7 @@ class Card:
     audience: tuple[str, ...] = ()
     expires: int = 0
     imported: bool = False
+    public_text: str = ""
 
 
 def _digest(*parts) -> str:
@@ -237,6 +238,7 @@ class Memory:
                     audience=readers,
                     expires=grant["expires"] if grant else 0,
                     question=grant["question"] if grant else "",
+                public_text=grant["summary"] if grant else "",
                     imported=row["managed_project"] is None,
                 ),
             )
