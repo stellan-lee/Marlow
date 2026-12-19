@@ -59,6 +59,7 @@ class Settings:
     # Historic raw text never leaves the machine just because a key was set.
     history_to_model: bool = False
     fingerprint: str = ""
+    sync_seconds: int = 0
 
     @property
     def database(self) -> Path:
@@ -93,6 +94,7 @@ def _settings(home: Path, data: dict) -> Settings:
             "timezone",
             "gateway",
             "history_to_model",
+            "sync_seconds",
         }
         or type(data.get("version")) is not int
         or data["version"] != 1
@@ -123,6 +125,9 @@ def _settings(home: Path, data: dict) -> Settings:
         gateway.get("bindings", {}), dict
     ):
         raise ValueError("gateway 配置有误")
+    period = data.get("sync_seconds", 0)
+    if type(period) is not int or (period != 0 and not 60 <= period <= 86400):
+        raise ValueError("sync_seconds 必须为 0 或 60 到 86400 秒。")
     if type(data.get("history_to_model", False)) is not bool:
         raise ValueError("history_to_model 必须为布尔值")
     return Settings(
@@ -135,6 +140,7 @@ def _settings(home: Path, data: dict) -> Settings:
         gateway,
         data.get("history_to_model", False),
         digest(data),
+        period,
     )
 
 

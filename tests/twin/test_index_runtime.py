@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from marlow_twin.cli import _sync
+from marlow_twin.feed import synchronize as _sync
 from marlow_twin.config import initialize
 from marlow_twin.index import IndexUnavailable
 from marlow_twin.runtime import Runtime
@@ -167,3 +167,63 @@ def test_recall_invalidates_an_in_flight_decision(trial, stage):
     with rt.session() as mem:
         assert not mem.cards()
     assert _SENTENCE not in rt.local("飞书 网关")
+
+
+@pytest.mark.parametrize("seconds", [1, -1, 59, 86401, 60.5, "300", True, None])
+def test_gateway_refresh_rejects_unbounded_or_ambiguous_interval(tmp_path, seconds):
+    with pytest.raises(ValueError, match="sync_seconds"):
+        initialize(
+            dict(
+                version=1, owner="me", project="test", model="x", sync_seconds=seconds
+            ),
+            tmp_path,
+        )
+
+
+@pytest.mark.asyncio
+async def test_refresh_retries_local_failure_and_exits_on_stop(
+    trial, monkeypatch, caplog
+):
+    import asyncio
+    from marlow_twin import feed
+
+    rt, path = trial
+    cfg = rt.settings.home / "twin.json"
+    data = json.loads(cfg.read_text())
+    data["sync_seconds"] = 60
+    cfg.write_text(json.dumps(data))
+    from marlow_twin.config import load
+
+    rt = Runtime(load(rt.settings.home), provider=TraceProvider())
+    stop = asyncio.Event()
+    attempts = []
+    wait_for = asyncio.wait_for
+
+    async def tick(awaitable, timeout):
+        attempts.append(timeout)
+        if len(attempts) == 1:
+            awaitable.close()
+            path.write_text(
+                json.dumps(
+                    dict(
+                        tenant="t",
+                        document_id="d",
+                        revision_id=4,
+                        raw_content="上游更新",
+                    )
+                )
+            )
+            raise TimeoutError
+        stop.set()
+        return await wait_for(awaitable, timeout=1)
+
+    monkeypatch.setattr(feed.asyncio, "wait_for", tick)
+    path.write_text("PRIVATE-malformed")
+    await feed.refresh(rt, stop)
+    assert attempts == [60, 60]
+    assert "refresh unavailable" in caplog.text
+    assert "PRIVATE" not in caplog.text
+    assert not rt.provider.calls
+    assert "上游更新" in rt.local("飞书 更新")
+    await feed.refresh(rt, stop)
+    assert len(attempts) == 2

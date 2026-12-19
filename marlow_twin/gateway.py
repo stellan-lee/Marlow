@@ -360,6 +360,11 @@ class TwinGateway:
             )
 
         async with connect(self.config.platform, self.config.account) as self.channel:
+            background = None
+            if self.settings.sync_seconds:
+                from .feed import refresh
+
+                background = asyncio.create_task(refresh(self.runtime, self._stop))
             try:
                 await _listen(self.channel, self._receive, ready, self._stop)
             finally:
@@ -367,6 +372,8 @@ class TwinGateway:
                 # Accepted and unclaimed work resumes on the next startup.
                 self._shutdown()
                 await asyncio.gather(*self._workers)
+                if background is not None:
+                    await background
 
     async def serve(self) -> bool:
         self.failed = False

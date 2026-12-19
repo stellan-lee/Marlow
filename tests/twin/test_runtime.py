@@ -515,3 +515,30 @@ def test_guard_unknowns_and_unsafe_terminal_data(trial):
     for message in ("abc\x1b[31m", "a\rhidden", "p\u202eevil", "x" * 8001):
         assert "没有读取附件" in s.own(message)
     assert s.model.calls == []
+
+
+def test_public_rationale_is_explicit_without_private_recall(trial):
+    s = trial
+    key = teach(s)
+    release(s, key)
+    s.a("断联")
+    before = len(s.model.calls)
+    answer = s.a("为什么？")
+    assert "PRIVATE" not in answer and "没有另外核准" in answer
+    assert len(s.model.calls) == before
+    invitation = s.own("发布 M1 a | 先查通路 | 通路有几条？ | 要区分上游和单点")
+    assert "要区分上游" in invitation
+    s.own(confirm(invitation))
+    assert "依据已经变化" in s.a("为什么")
+    assert "先查通路" in s.a("断联")
+    assert "要区分上游" in s.a("为什么")
+    s.own("撤回 M1")
+    assert "要区分上游" not in s.a("为什么")
+
+
+def test_greeting_and_controls_do_not_count_as_reviews(trial):
+    s = trial
+    for message in ("你好呀！", "hello", "怎么用？", "/start"):
+        assert "初审" in s.a(message)
+    assert not s.model.calls
+    assert "受理 0 件" in s.own("周报 0")

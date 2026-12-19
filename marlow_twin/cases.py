@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from . import context
 from .ledger import Reject, Turn, Work, discard_dependencies
 
@@ -15,7 +17,7 @@ GUEST_HELP = """我是 Marlow，提供 AI 初审建议。直接发来你想解�
 同一件事可以接着补充。要另开一件，请发「新问题 + 需求」。
 发「进度」找回事项，「继续 编号」切换，「采纳」「还缺信息」「返工」反馈结果。
 发「转交」先预览给本人的内容。需要你单独确认才进入收件箱。"""
-FOOT = "采纳 · 还缺信息 · 返工 · 转交"
+FOOT = "为什么 · 采纳 · 还缺信息 · 返工 · 转交"
 
 
 def ask(t: Turn, request: str, complete, *, new=False, force=False):
@@ -294,3 +296,38 @@ def refresh(t: Turn, arg):
         dict(code=case["code"], rev=case["rev"], text=arg),
         f"将用这段话更新事项 {case['code']}。之前的材料只留作复盘，不再用于新判断。\n{arg}",
     )
+
+
+def explain(t: Turn, code: str):
+    """Revalidate the delivered response. Never ask a model to invent its rationale."""
+    case = _select(t, code)
+    t.depends.add(case["code"])
+    row = t.one(
+        """SELECT result,state,checks FROM twin_turns
+           WHERE work_id=? AND result IN ('reply','ask','private','handoff','unanswered','stale')
+           ORDER BY seq DESC LIMIT 1""",
+        case["code"],
+    )
+    if (
+        not row
+        or row["result"] != "reply"
+        or case["step"] != "reply"
+        or row["state"] not in ("sent", "verified-received")
+    ):
+        return "目前没有已送达、能核对依据的判断。你可以补充会改变结论的条件。"
+    current = {c.key: c for c in t.active()}
+    checks = json.loads(row["checks"])
+    if {key for key, _ in checks} != current.keys():
+        return "本次初审的依据已经变化。请用「继续」加当前情况，按最新依据重审。"
+    keys = [key for key, state in checks if state == "applies"]
+    fresh = t.mem.validate(keys, guest=t.guest, expected_generation=t.mem.generation)
+    lines = []
+    for card in fresh:
+        reason = card.why if t.owner else card.text.partition("\n公开理由 · ")[2]
+        basis = card.when + (f"（已排除 {card.unless}）" if card.unless else "")
+        lines.append(
+            basis
+            + "\n"
+            + (reason or "没有另外核准的公开理由。如需本人补充，可发「转交」。")
+        )
+    return "上次初审采用的条件与依据\n" + "\n\n".join(lines)

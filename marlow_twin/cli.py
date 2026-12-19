@@ -33,6 +33,12 @@ def register(subparsers):
         "--guest", action="append", default=[], help="Trusted reader alias, repeatable"
     )
     init.add_argument("--timezone", default="UTC")
+    init.add_argument(
+        "--sync-seconds",
+        type=int,
+        default=0,
+        help="Optional gateway check interval for an authorized Feishu export (60–86400 seconds)",
+    )
     commands.add_parser(
         "doctor", help="Check the profile, dependencies and gateway settings offline"
     )
@@ -142,34 +148,13 @@ def _doctor(settings):
         else "未配置 MARLOW_TWIN_API_KEY",
         "历史原文补查": "允许" if settings.history_to_model else "关闭",
         "网关": gateway,
+        "网关定时同步": f"每 {settings.sync_seconds} 秒"
+        if settings.sync_seconds
+        else "关闭",
         "飞书索引": "待同步检查"
         if (settings.home / "twin-index.json").exists()
         else "未配置",
     }
-
-
-def _sync(runtime, check):
-    from .ledger import discard_dependencies, index_for
-
-    idx = index_for(runtime.settings)
-    if check:
-        return {"最近有效记录（最多 5 条）": len(idx.recent(5))}
-    result = idx.sync()  # never hold the engine transaction during bulk ingest
-    with runtime.session() as mem, mem.atomic():
-        rows = mem.db.execute("SELECT family,ref,revision FROM twin_links").fetchall()
-        current = idx.valid_links([(ref, rev) for _, ref, rev in rows])
-        withdrawn = [family for family, ref, rev in rows if (ref, rev) not in current]
-        for family in withdrawn:
-            mem.forget(family, expected_generation=mem.generation)
-            mem.db.execute("DELETE FROM twin_links WHERE family=?", (family,))
-        if withdrawn:
-            discard_dependencies(
-                mem,
-                memory=True,
-                sources={r["ref"] for r in rows if r["family"] in withdrawn},
-            )
-        result["lessons_withdrawn"] = len(withdrawn)
-    return result
 
 
 def _manage(rt, args):
@@ -251,6 +236,7 @@ def _run(args):
                     model=args.model,
                     timezone=args.timezone,
                     guests=args.guest,
+                    sync_seconds=args.sync_seconds,
                 )
             )
         return (
@@ -307,7 +293,9 @@ def _run(args):
             if text:
                 print("Marlow › " + rt.local(text))
     if op == "sync":
-        return _sync(rt, args.check)
+        from .feed import synchronize
+
+        return synchronize(rt, args.check)
     if op == "reconcile":
         with _stopped():
             return _manage(rt, args)

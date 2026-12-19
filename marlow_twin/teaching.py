@@ -15,7 +15,7 @@ OWNER_HELP = """直接发需求，或试试以下操作
 也可以发「教我」加一段口述，我会先整理给你看。
 记忆 · 依据 编号 · 搜索 关键词 · 飞书 关键词 · 回顾
 纠正 编号 具体改法 · 暂停 编号 · 恢复 编号 新案例
-发布 编号 同事 | 公开建议 | 必要时的追问
+发布 编号 同事 | 公开建议 | 必要时的追问 | 公开理由（可省）
 撤回 编号 · 忘记 编号 · 收件箱 · 周报
 所有教学和分享都要你确认。发「取消」放弃预览。"""
 
@@ -190,15 +190,19 @@ def publish(t: Turn, arg: str):
     args = head.split()
     if len(args) == 1 and len(t.settings.guests) == 1:
         args.append(t.settings.guests[0])
-    if len(args) not in (2, 3) or len(parts) > 2 or (parts and not parts[0]):
+    if len(args) not in (2, 3) or len(parts) > 3 or (parts and not parts[0]):
         raise Reject(
-            "发「发布 编号 同事名 天数 | 公开建议 | 澄清问句」。多个同事用英文逗号分开，默认 7 天。"
+            "发「发布 编号 同事名 天数 | 公开建议 | 澄清问句 | 公开理由」。多个同事用英文逗号分开，默认 7 天。"
         )
     card = t.mem.lookup(t.resolve(args[0]))
     if card.imported:
         raise Reject("旧库判断只供复盘。请先核对并重新教学。")
     if not parts:
         parts = [card.text]
+    if len(parts) == 3:
+        public_reason = parts.pop()
+        if public_reason:
+            parts[0] += "\n公开理由 · " + public_reason
     readers = args[1].replace("，", ",").split(",")
     if (
         not set(readers) <= set(t.settings.guests)

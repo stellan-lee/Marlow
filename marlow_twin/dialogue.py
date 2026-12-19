@@ -156,6 +156,24 @@ def dispatch(t: Turn, complete):
     cmd = parts[0] if parts else ""
     arg = parts[1].strip() if len(parts) == 2 else ""
     cmd = _ALIASES.get(cmd, cmd)
+    if text.casefold().rstrip("！!。?？") in (
+        "你好",
+        "你好呀",
+        "hi",
+        "hello",
+        "你能做什么",
+        "怎么用",
+        "能帮我什么",
+        "如何使用",
+    ):
+        return teaching.OWNER_HELP if t.owner else cases.GUEST_HELP
+    if cmd == "为什么" or text.rstrip("？?。") in (
+        "为什么",
+        "为什么这样判断",
+        "为什么这么说",
+        "为什么这么做",
+    ):
+        return cases.explain(t, arg)
     if cmd == "帮助" or not body:
         return teaching.OWNER_HELP if t.owner else cases.GUEST_HELP
     if cmd in ("text_only", "text_limit"):
@@ -189,7 +207,7 @@ def dispatch(t: Turn, complete):
                     t.metrics.record("background", event=t.token)
         t.cancel()
         return "已结束本次预览，未更新判断。"
-    if cmd in ("进度", "继续") and (not arg or len(arg) == 8 and arg.isalnum()):
+    if cmd in ("进度", "继续") and (not arg or re.fullmatch("[a-f0-9]{8}", arg)):
         return cases.progress(t, arg)
     if cmd == "更新背景":
         return cases.refresh(t, arg)
