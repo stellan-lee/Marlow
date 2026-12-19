@@ -53,7 +53,13 @@ class AIAgent:
     ):
         from marlow_cli.config import load_config
 
+        from marlow_twin.config import is_twin_profile
+
         self.profile = get_marlow_home().absolute()
+        if is_twin_profile(self.profile):
+            raise CodexConfigurationError(
+                "This profile is dedicated to Marlow Twin. Use marlow twin or a separate work profile."
+            )
         self.config = load_config()
         self.runtime_config = (self.config.get("runtime") or {}).get("codex") or {}
         import os
