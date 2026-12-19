@@ -6,6 +6,8 @@
 
 在已安装 [Marlow Memory Engine](twin-memory.md) 的环境里操作。以下命令使用当前档案。示例的档案所有者为 `owner`，项目为 `pilot`。如需导入旧记忆库，请在首次同步或聊天之前完成。
 
+**中文菜单**　第一次选 6 可以接入标准 JSONL 或 SQLite 导出。输入本机路径。SQLite 会列出普通表及缺失字段，不读取正文。在屏幕上核对所选表、映射、导出模式、租户及获准 ID 后，输入 `sync` 才保存并同步。已有配置会直接复用。字段冲突、嵌套结构或非标准导出请按以下步骤手工核对。
+
 1. 若已有 SQLite 索引，先运行 `marlow -p review twin inspect-index /absolute/path/to/export.sqlite3`。它只检查指定文件的表名和列名，返回 `fields` 建议及 `missing` 提示，不读取业务记录，不改配置。只支持已完成的普通表快照。若有活动 WAL，请从上游应用导出一致性备份，保留日志文件。
 2. 在当前档案的 `twin.json` 旁创建 `twin-index.json`。在 macOS 或 Linux 上用 `chmod 600` 保护配置。文件的 `owner`、`project` 必须和档案一致。显式指定允许读取的会话和文档 ID，至少一项。不要使用通配符。
 3. 在导出任务成功结束后运行 `marlow -p review twin sync`。接到每日任务的最后一步即可。`sync --check` 只尝试读本机缓存，最多统计最近 5 条。

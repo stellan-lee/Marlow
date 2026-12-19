@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +12,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from marlow_cli.profiles import get_profile_dir, validate_profile_name
 from marlow_twin.config import _slug, check_private_env, load
+from marlow_twin.index import inspect_sqlite
+from marlow_twin.index_source import Export, IndexUnavailable
 
 
 def prompt(title, default=""):
@@ -74,6 +78,80 @@ def coordinates(root):
     )
     print(f"核对 {root / 'twin.json'} 的 model 字段。offline 需换成实际可用的模型名。")
     print("请勿在聊天里粘贴密钥。配置后先检查档案，再按 docs/twin-gateway.md 配对。")
+
+
+def configure_feed(cfg):
+    """First connection only. Inspect schema names, never infer authorization."""
+    dest = cfg.home / "twin-index.json"
+    if os.path.lexists(dest) or (cfg.home / "twin-feishu" / "index.sqlite3").exists():
+        raise IndexUnavailable("此档案已有索引或配置，请先核对原有来源。")
+    raw = prompt("输入飞书导出的本机路径，留空返回")
+    if not raw:
+        return False
+    src = Path(raw).expanduser().absolute()
+    if (
+        not src.is_file()
+        or src.is_symlink()
+        or src.resolve().is_relative_to(cfg.home / "twin-feishu")
+    ):
+        raise IndexUnavailable("请指定上游导出的普通文件。")
+    fmt = prompt(
+        "格式 sqlite 或 jsonl", "jsonl" if src.suffix.lower() == ".jsonl" else "sqlite"
+    )
+    data = dict(owner=cfg.owner, project=cfg.project, path=str(src), format=fmt)
+    if fmt == "sqlite":
+        tables = inspect_sqlite(src)["tables"]
+        if not tables:
+            raise IndexUnavailable("没有可检查的普通表。")
+        for t in tables:
+            print(
+                t["table"],
+                "请补充 " + ", ".join(t["missing"]) if t["missing"] else "可核对字段",
+            )
+        table = prompt("输入要接入的表名")
+        proposal = next((t for t in tables if t["table"] == table), None)
+        if not proposal or proposal["missing"]:
+            raise IndexUnavailable(
+                "请根据 docs/twin-index.md 核对缺失或冲突的字段。没有保存。"
+            )
+        data.update(table=table, fields=proposal["fields"])
+    elif fmt != "jsonl":
+        raise IndexUnavailable("只支持 sqlite 和 jsonl。")
+
+    def ids(title):
+        return [
+            s.strip() for s in prompt(title).replace("，", ",").split(",") if s.strip()
+        ]
+
+    data.update(
+        mode=prompt("完整快照填 snapshot，保留完整增量日志且含撤回事件填 delta"),
+        tenant=prompt("获准的飞书租户标识"),
+        chats=ids("获准的会话 ID，逗号分隔，没有请留空"),
+        documents=ids("获准的文档 ID，逗号分隔，没有请留空"),
+    )
+    body = json.dumps(data, ensure_ascii=False, indent=2).encode() + b"\n"
+    if len(body) > 65536:
+        raise IndexUnavailable("索引配置过长。")
+    Export.parse(body, cfg.home, cfg.owner, cfg.project)
+    print(body.decode())
+    print(
+        "请逐项核对版本、撤回字段和授权范围。只同步到本机，回顾时再决定是否交给模型。"
+    )
+    if prompt("输入 sync 保存配置并首次同步") != "sync":
+        return False
+    if not cfg.current():
+        raise IndexUnavailable("档案在配置期间已变化，请核对后重试。")
+    fd, path = tempfile.mkstemp(dir=cfg.home)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(body)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(path, dest)
+    finally:
+        os.unlink(path)
+    print(f"已保存 {dest}。如果同步失败，请按 docs/twin-index.md 核对这个文件。")
+    return True
 
 
 def console():
@@ -148,6 +226,17 @@ def console():
                         str(Path(source).expanduser().absolute()),
                     )
             elif choice in ("1", "2", "6", "8"):
+                if choice == "6" and not os.path.lexists(root / "twin-index.json"):
+                    if (
+                        not cfg.database.exists()
+                        and prompt(
+                            "同步会新建数据库。需要导入旧库请先选 7。输入 new 使用新库"
+                        )
+                        != "new"
+                    ):
+                        continue
+                    if not configure_feed(cfg):
+                        continue
                 cli(
                     "-p",
                     name,
@@ -158,6 +247,8 @@ def console():
                 )
             else:
                 print("请输入菜单里的数字。")
+        except IndexUnavailable as e:
+            print(str(e))
         except subprocess.CalledProcessError:
             print("请核对上面的提示。没有自动重试。")
 

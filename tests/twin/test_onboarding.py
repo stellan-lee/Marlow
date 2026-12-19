@@ -111,3 +111,74 @@ def test_operator_menu_runs_gateway_only_when_explicitly_requested(
         ("-p", "review", "twin", "chat"),
         ("-p", "review", "gateway", "run"),
     ]
+
+
+@pytest.mark.parametrize("fmt", ["sqlite", "jsonl"])
+def test_feed_setup_checks_scope_and_never_previews_content(
+    tmp_path, monkeypatch, capsys, fmt
+):
+    import sqlite3
+    import json
+    from scripts import twin_console as ui
+    from marlow_twin.index import FeishuIndex, IndexUnavailable
+
+    cfg = initialize(DATA, tmp_path)
+    src = tmp_path / ("samples." + fmt)
+    table = []
+    if fmt == "sqlite":
+        with sqlite3.connect(src) as db:
+            db.execute(
+                "CREATE TABLE messages(tenant_id,open_chat_id,msg_id,updated_ms,body_text)"
+            )
+            db.execute(
+                "INSERT INTO messages VALUES('tenant','allowed','1',1780000000000,'PRIVATE-A')"
+            )
+            db.execute(
+                "INSERT INTO messages VALUES('tenant','other','2',1780000000000,'PRIVATE-B')"
+            )
+        table = ["messages"]
+    else:
+        src.write_text(
+            "".join(
+                json.dumps(
+                    dict(
+                        tenant="tenant",
+                        chat_id=c,
+                        message_id=str(i),
+                        revision=1,
+                        text="PRIVATE-" + letter,
+                    )
+                )
+                + "\n"
+                for i, (c, letter) in enumerate([("allowed", "A"), ("other", "B")])
+            )
+        )
+    replies = iter([str(src), fmt, *table, "snapshot", "tenant", "allowed", "", "sync"])
+    monkeypatch.setattr(ui, "prompt", lambda *_: next(replies))
+    assert ui.configure_feed(cfg)
+    assert "PRIVATE" not in capsys.readouterr().out
+    conf = tmp_path / "twin-index.json"
+    assert conf.stat().st_mode & 0o777 == 0o600
+    idx = FeishuIndex.load(owner=cfg.owner, project=cfg.project, home=cfg.home)
+    assert idx.sync()["active"] == 1
+    assert idx.recent()[0].text == "PRIVATE-A"
+    with pytest.raises(IndexUnavailable):
+        ui.configure_feed(cfg)
+
+
+@pytest.mark.parametrize("scope,answer", [("", "sync"), ("*", "sync"), ("one", "no")])
+def test_unapproved_feeds_cannot_leave_a_config(tmp_path, monkeypatch, scope, answer):
+    from scripts import twin_console as ui
+    from marlow_twin.index import IndexUnavailable
+
+    src = tmp_path / "feed.jsonl"
+    src.touch()
+    cfg = initialize(DATA, tmp_path)
+    replies = iter([str(src), "jsonl", "snapshot", "tenant", scope, "", answer])
+    monkeypatch.setattr(ui, "prompt", lambda *_: next(replies))
+    if answer == "sync":
+        with pytest.raises(IndexUnavailable):
+            ui.configure_feed(cfg)
+    else:
+        assert not ui.configure_feed(cfg)
+    assert not (tmp_path / "twin-index.json").exists() and not cfg.database.exists()
