@@ -50,7 +50,7 @@ Update semantics:
   distribution.yaml) are replaced from the new source.
 * ``config.yaml`` is distribution-owned but preserved on update unless
   ``--force-config`` is passed (user overrides typically live here).
-* User-owned paths (memory-workspaces/, memory-migration/, memories/,
+* User-owned paths (Twin state and index sources, memory-workspaces/, memory-migration/, memories/,
   sessions/, state.db, auth.json, .env, logs/, workspace/, home/,
   plans/, *_cache/, and anything under
   ``local/``) are never touched.
@@ -67,6 +67,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.profile_privacy import TWIN_ROOTS, twin_feed_files
 from agent.skill_utils import is_excluded_skill_path
 
 
@@ -105,6 +106,7 @@ USER_OWNED_EXCLUDE: frozenset = frozenset({
     "auth.lock", "active_profile", ".update_check",
     "errors.log", ".marlow_history",
     # User data
+    *TWIN_ROOTS,
     "memories", "memory-workspaces", "memory-migration",
     "memory_consolidation.db", "memory_consolidation.db-shm",
     "memory_consolidation.db-wal", "memory_consolidation.db-journal",
@@ -567,12 +569,26 @@ def _copy_dist_payload(
     ``.env.template`` is renamed to ``.env.EXAMPLE`` in the target to avoid
     shadowing a real ``.env``.
     """
-    target.mkdir(parents=True, exist_ok=True)
+    from marlow_cli.profiles import _private_profile_ignore
 
-    for entry in staged.iterdir():
+    target.mkdir(parents=True, exist_ok=True)
+    private = _private_profile_ignore(staged)
+    entries = list(staged.iterdir())
+    names = [entry.name for entry in entries]
+    skipped = private(str(staged), names) | _private_profile_ignore(target)(str(target), names)
+    # Updates replace whole directories. Never remove a local feed's parent.
+    for feed in twin_feed_files(target):
+        if feed.is_relative_to(target) and feed != target:
+            skipped.add(feed.relative_to(target).parts[0])
+
+    def _ignore(directory, names):
+        # Only root names are reserved for Twin. A skill named "twin" is fine.
+        return private(directory, names) | ((USER_OWNED_EXCLUDE - TWIN_ROOTS) & set(names))
+
+    for entry in entries:
         name = entry.name
 
-        if name in USER_OWNED_EXCLUDE:
+        if name in USER_OWNED_EXCLUDE or name in skipped:
             continue
         if name == ENV_TEMPLATE_FILENAME:
             shutil.copy2(entry, target / ENV_EXAMPLE_FILENAME)
@@ -588,7 +604,7 @@ def _copy_dist_payload(
             shutil.copytree(
                 entry,
                 dest,
-                ignore=lambda d, names: [n for n in names if n in USER_OWNED_EXCLUDE],
+                ignore=_ignore,
             )
         else:
             shutil.copy2(entry, dest)

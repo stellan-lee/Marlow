@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.profile_privacy import protects_twin, twin_root_entry
+
 try:
     from marlow_constants import get_marlow_home
 except Exception:  # pragma: no cover — plugin may load before constants resolves
@@ -74,7 +76,7 @@ def _protects_memory(parts: tuple[str, ...]) -> bool:
     """Reject private memory state and directories that can contain it."""
     if parts and parts[0] == "profiles":
         parts = parts[2:]
-    return not parts or parts[0] in _MEMORY_STATE_PATHS
+    return not parts or parts[0] in _MEMORY_STATE_PATHS or twin_root_entry(parts[0])
 
 
 def is_safe_path(path: Path) -> bool:
@@ -84,8 +86,11 @@ def is_safe_path(path: Path) -> bool:
     """
     marlow_home = get_marlow_home().resolve()
     try:
-        relative = path.resolve().relative_to(marlow_home)
-        return not _protects_memory(relative.parts)
+        resolved = path.resolve()
+        relative = resolved.relative_to(marlow_home)
+        return not _protects_memory(relative.parts) and not protects_twin(
+            marlow_home, resolved, include_parents=True
+        )
     except (ValueError, OSError):
         pass
     # Allow /tmp/marlow-* explicitly

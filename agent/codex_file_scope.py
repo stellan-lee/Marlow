@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import functools
 
+from agent.profile_privacy import protects_twin
+
 _CURRENT = ContextVar("marlow_file_disclosure", default=None)
 
 
@@ -48,6 +50,7 @@ def permits_delivery(path):
         or path.is_relative_to(profile / "memories")
         or path.is_relative_to(profile / "memory-workspaces")
         or path.is_relative_to(profile / "memory-migration")
+        or protects_twin(profile, path)
     ):
         return False
     # Credential stores are private even outside the current profile layout.
