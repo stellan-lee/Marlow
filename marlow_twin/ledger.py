@@ -156,6 +156,27 @@ class Turn:
         if not verify_links(self.settings, self.links):
             raise Reject("有飞书依据已变化或无法核实。请先在本机同步索引，再重新查看。")
 
+    def visible_catalog(self):
+        """The owner may browse independent lessons during an index outage.
+
+        A partial list must never be used for inference or for a release.
+        """
+        if not self.owner:
+            raise PermissionError
+        self.check_memory = True
+        rows = self.db.execute("SELECT family,ref,revision FROM twin_links").fetchall()
+        all_cards = self.mem.cards(include_paused=True)
+        if not rows:
+            return all_cards, 0
+        try:
+            valid = index_for(self.settings).valid_links([(r[1], r[2]) for r in rows])
+        except (OSError, ValueError):
+            valid = set()
+        unavailable = {k for k, ref, rev in rows if (ref, rev) not in valid}
+        self.links.extend([ref, rev] for ref, rev in valid)
+        permitted = tuple(c for c in all_cards if c.family not in unavailable)
+        return permitted, len(all_cards) - len(permitted)
+
     def active(self):
         cards = self.mem.cards(guest=self.guest)
         if self.owner:
@@ -307,26 +328,41 @@ class Turn:
         return code
 
 
-def discard_dependencies(mem: Memory, *, case=None, memory=False, sources=()):
+def discard_dependencies(
+    mem: Memory, *, case=None, memory: Settings | None = None, sources=()
+):
     """Erase just the cached outputs that depended on the withdrawn material."""
 
-    def affected(stamp):
+    remaining: dict[str, list[str]] = {}
+
+    def affected(stamp, actor=None):
         info = json.loads(stamp)
         if not isinstance(info, dict):
             return True
         if case and case in info["cases"]:
             return True
-        if memory and (info["generation"] is not None or info["coverage"]):
+        if memory and info["generation"] is not None:
             return True
-        return bool(sources and any(link[0] in sources for link in info["links"]))
+        if memory and info["coverage"]:
+            if actor is None or actor not in memory.guests:
+                return True
+            # Guest card keys never contain the owner's family id. Rebuild
+            # only that reader's projection, once per affected batch.
+            if actor not in remaining:
+                remaining[actor] = [
+                    c.key for c in mem.cards(guest=memory.identity(actor))
+                ]
+            if info["coverage"] != remaining[actor]:
+                return True
+        return bool(sources and any(tuple(link) in sources for link in info["links"]))
 
     for row in mem.db.execute("SELECT scope,stamp FROM twin_previews").fetchall():
         if affected(row["stamp"]):
             mem.db.execute("DELETE FROM twin_previews WHERE scope=?", (row["scope"],))
     for row in mem.db.execute(
-        "SELECT token,stamp FROM twin_turns WHERE state='ready'"
+        "SELECT token,actor,stamp FROM twin_turns WHERE state='ready'"
     ).fetchall():
-        if affected(row["stamp"]):
+        if affected(row["stamp"], row["actor"]):
             mem.db.execute(
                 "UPDATE twin_turns SET body=NULL,stamp=NULL,state='cancelled' WHERE token=?",
                 (row["token"],),

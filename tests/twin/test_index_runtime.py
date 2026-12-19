@@ -227,3 +227,72 @@ async def test_refresh_retries_local_failure_and_exits_on_stop(
     assert "上游更新" in rt.local("飞书 更新")
     await feed.refresh(rt, stop)
     assert len(attempts) == 2
+
+
+def test_purge_withdrawn_source_from_unconfirmed_extract_and_queued_copy(trial):
+    rt, source = trial
+    command, excerpt = _extract(rt)
+    confirmation = _confirm(rt.local(command))
+    sent = rt.accept("owner", "other", "token", "飞书 网关")
+    rt.process(sent)
+    with rt.session() as mem:
+        assert excerpt in mem.db.execute("SELECT data FROM twin_previews").fetchone()[0]
+    source.write_text(json.dumps(dict(tenant="t", document_id="d", deleted=True)))
+    assert _sync(rt)["lessons_withdrawn"] == 0
+    with rt.session() as mem:
+        assert not mem.db.execute("SELECT data FROM twin_previews").fetchall()
+        assert not mem.db.execute(
+            "SELECT body FROM twin_turns WHERE body IS NOT NULL"
+        ).fetchall()
+    assert rt.claim(sent) is None
+    assert "已保存" not in rt.local(confirmation)
+
+
+def test_outage_does_not_hide_unrelated_manual_lessons_or_allow_partial_inference(
+    trial,
+):
+    rt, source = trial
+    rt.local(_confirm(rt.local("教我 主动巡查 | 先查清单 | 不漏检查项")))
+    command, _ = _extract(rt)
+    rt.local(_confirm(rt.local(command)))
+    assert "先查网关" in rt.local("记忆")
+    calls = len(rt.provider.calls)
+    source.unlink()
+    listed = rt.local("记忆")
+    assert "先查清单" in listed and "已隐藏" in listed and "先查网关" not in listed
+    assert "先查清单" in rt.local("依据 M1")
+    assert "先查网关" not in rt.local("依据 M2")
+    assert "核实" in rt.local("网关中断了应该如何处理")
+    assert len(rt.provider.calls) == calls
+
+
+def test_review_gets_past_brief_and_irrelevant_recent_noise(trial):
+    rt, source = trial
+    cfg = source.parent / "twin-index.json"
+    settings = json.loads(cfg.read_text())
+    settings["chats"] = ["oc_test"]
+    cfg.write_text(json.dumps(settings))
+
+    def record(i, text):
+        return json.dumps(
+            dict(
+                tenant="t",
+                chat_id="oc_test",
+                message_id=f"om_{i}",
+                create_time=1770000000 + i,
+                text=text,
+            )
+        )
+
+    source.write_text(
+        "\n".join(
+            [record(0, "如果上游中断，先查网关，因为大家来自同一链路。")]
+            + [record(i, "收到，明天上午九点半在前台集合") for i in range(1, 56)]
+            + [record(i, "好的") for i in range(56, 130)]
+        )
+    )
+    _sync(rt)
+    assert "同一链路" in rt.local("回顾")
+    rt.local("背景不足")
+    assert "同一链路" not in rt.local("回顾")
+    assert not rt.provider.calls

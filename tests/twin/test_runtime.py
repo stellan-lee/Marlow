@@ -600,3 +600,18 @@ def test_cross_session_work_search_is_literal_scoped_and_revocable(trial):
     assert "已清除" in s.a(confirm(s.a("清除")))
     assert code not in s.a("找事项 单独离线")
     assert not s.model.calls
+
+
+def test_withdrawal_erases_only_the_affected_readers_queued_projection(trial):
+    s = trial
+    release(s, teach(s), "a")
+    other = s.own(confirm(s.own("教我 另一处断联 | 其他流程 | 其他原因")))
+    release(s, re.search("M[0-9]+", other)[0], "b")
+    pending = []
+    for member in ("a", "b"):
+        token = s.rt.accept(member, "dm-" + member, "req", "另一处断联")
+        s.rt.process(token)
+        pending.append(token)
+    assert "已移除" in s.own(confirm(s.own("忘记 M1")))
+    assert s.rt.claim(pending[0]) is None
+    assert "PUBLIC-ADVICE" in s.rt.claim(pending[1])

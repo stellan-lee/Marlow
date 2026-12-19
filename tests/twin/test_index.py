@@ -181,6 +181,56 @@ def test_edit_conflict_and_same_revision_replay(tmp_path):
     assert not idx.current(old.ref, True)
 
 
+@pytest.mark.parametrize(
+    ("times", "expected"),
+    [
+        (dict(revision="0", revision_id=12, update_time=30), 12),
+        (dict(revision=0, revision_id="0", update_time="30"), 30),
+        (dict(revision=None, update_time="0"), 1700000000),
+        (dict(revision=0, update_time=0, create_time="1700000000123"), 1700000000123),
+    ],
+)
+def test_revision_skips_only_missing_or_numeric_zero(tmp_path, times, expected):
+    idx = config(tmp_path)
+    dump(tmp_path, message() | times)
+    assert idx.sync()["active"] == 1
+    (row,) = idx.recent()
+    assert row.revision == expected
+    assert row.occurred == 1700000000
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        dict(revision=False, update_time=9),
+        dict(revision="not a number", revision_id=8),
+        dict(revision=-1),
+        dict(revision=0, update_time=0, create_time=0),
+        dict(revision=2, create_time=False),
+    ],
+)
+def test_malformed_revisions_never_fall_back_to_another_clock(tmp_path, times):
+    idx = config(tmp_path)
+    dump(tmp_path, message())
+    idx.sync()
+    dump(tmp_path, message() | times)
+    with pytest.raises(IndexUnavailable):
+        idx.sync()
+    with pytest.raises(IndexUnavailable):
+        idx.recent()
+
+
+def test_zero_ordered_revocation_cannot_fall_back_to_creation_time(tmp_path):
+    idx = config(tmp_path, mode="delta")
+    dump(
+        tmp_path,
+        message(rev=1700000100),
+        message(rev=0, update_time="0", visible=False),
+        message(rev=1700000300),
+    )
+    assert idx.sync()["active"] == 0
+
+
 def test_missing_from_complete_snapshot_retires_even_on_restore(tmp_path):
     idx = config(tmp_path)
     dump(tmp_path, message(), message(key="om_b", text="机架", rev=9))
@@ -403,6 +453,58 @@ def test_sqlite_views_and_missing_mapping_rejected(tmp_path):
             table="records",
             fields={"text": "absent"},
         ).sync()
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        "unrelated",
+        "tenant, chat_id, message_id, revision, payload, deleted",
+        "tenant, chat_id, msg, revision, text, deleted",
+        "tenant, chat_id, msg, revision, payload",
+        "chat_id, msg, revision, payload, deleted",
+        "tenant, msg, revision, payload, deleted",
+        "tenant, chat_id, msg, payload, deleted",
+    ],
+)
+def test_empty_sqlite_table_must_still_match_export_contract(tmp_path, columns):
+    path = tmp_path / "export.db"
+    idx = config(
+        tmp_path,
+        path=path.name,
+        format="sqlite",
+        fields={"message_id": "msg", "text": "payload.raw", "deleted": "deleted"},
+    )
+    schema = "CREATE TABLE messages(tenant, chat_id, msg, revision, payload, deleted)"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(schema)
+        db.execute(
+            "INSERT INTO messages VALUES('tk_a','oc_a','om_a',1,?,0)",
+            (json.dumps({"raw": "保留原始判断"}),),
+        )
+        db.commit()
+        assert idx.sync()["active"] == 1
+        (before,) = idx.recent()
+        db.execute("DROP TABLE messages")
+        db.execute(f"CREATE TABLE messages({columns})")
+        with pytest.raises(IndexUnavailable):
+            idx.sync()
+        assert not idx.current(before.ref, before.revision)
+        db.execute("DROP TABLE messages")
+        db.execute(schema)
+        # A genuine empty snapshot now retires the original, still recoverable row.
+        assert idx.sync()["withdrawn"] == 1
+        assert not idx.current(before.ref, before.revision)
+
+
+def test_empty_sqlite_document_export_with_explicit_single_tenant(tmp_path):
+    path = tmp_path / "export.db"
+    idx = config(
+        tmp_path, path=path.name, format="sqlite", chats=[], tenant_scoped=True
+    )
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE messages(document_id, revision_id, raw_content)")
+    assert idx.sync()["active"] == 0
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")

@@ -376,6 +376,22 @@ class FeishuIndex:
             (limit,),
         )
 
+    def review_candidates(self):
+        """Page through up to 1,000 short source records without loading the full feed."""
+        cursor = None
+        for _ in range(20):
+            sql = "SELECT * FROM evidence WHERE body<>'' AND length(body) BETWEEN 12 AND 1200"
+            params = ()
+            if cursor is not None:
+                sql += " AND (occurred<? OR (occurred=? AND ref>?))"
+                params = (cursor.occurred, cursor.occurred, cursor.ref)
+            page = self._read(sql + " ORDER BY occurred DESC, ref LIMIT 50", params)
+            if page:
+                yield page
+            if len(page) < 50:
+                break
+            cursor = page[-1]
+
     def search(self, query: str, limit: int = 5) -> list[IndexRecord]:
         if (
             not isinstance(query, str)

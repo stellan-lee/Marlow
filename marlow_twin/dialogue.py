@@ -57,10 +57,17 @@ def _owner(t: Turn, cmd, arg, complete):
     if cmd in ("暂停", "恢复", "忘记", "撤回"):
         return teaching.change(t, cmd, arg)
     if cmd == "记忆":
-        t.connect_links()
-        page = int(arg) if arg.isdigit() and len(arg) < 6 and int(arg) else 1
-        cards = t.mem.cards(include_paused=True)
+        if arg and not (
+            arg.isascii() and arg.isdecimal() and len(arg) < 6 and int(arg)
+        ):
+            raise Reject(
+                "发「记忆」或「记忆 页码」查看，按教学原文查找请发「搜索 关键词」。"
+            )
+        page = int(arg or 1)
+        cards, hidden = t.visible_catalog()
         head = f"当前判断 {len(cards)} 条 · 第 {page} 页"
+        if hidden:
+            head += f"\n另有 {hidden} 条飞书依据待核实，已隐藏。请同步索引。"
         paragraphs = []
         for c in cards[(page - 1) * 6 : page * 6]:
             state = (
@@ -74,7 +81,7 @@ def _owner(t: Turn, cmd, arg, complete):
                 f"{t.short(c.family)} · v{c.version} · {state}\n{c.when[:55]} → {c.text[:70]}"
             )
         if not paragraphs:
-            return "本页没有判断。发「教我」加做法和原因，确认后才生效。"
+            return head + "\n本页没有判断。发「教我」加做法和原因，确认后才生效。"
         tail = f"\n下一页 · 记忆 {page + 1}" if len(cards) > page * 6 else ""
         return (
             head

@@ -337,7 +337,7 @@ def apply(t: Turn, action: str, data: dict):
         t.db.execute("DELETE FROM twin_links WHERE family=?", (data["family"],))
         # Previews and committed drafts can contain rendered teaching. No unrelated
         # sibling request may inherit approval after the underlying version vanished.
-        discard_dependencies(t.mem, memory=True)
+        discard_dependencies(t.mem, memory=t.settings)
         return "已移除这条判断及其来源版本和分享。原始飞书资料与已送达的消息不受影响。"
     raise Reject("这个预览已失效。")
 
@@ -424,13 +424,16 @@ def sources(t: Turn, cmd, arg):
         )
         return (reason and decision, decision, reason, record.occurred)
 
-    for r in sorted(idx.recent(50), key=rank, reverse=True):
-        if not any(rank(r)[:3]) or len(r.text) < 12:
+    candidates = (
+        row
+        for page in idx.review_candidates()
+        for row in sorted(page, key=rank, reverse=True)
+    )
+    for r in candidates:
+        if not any(rank(r)[:3]):
             continue
         source = [r.ref, r.revision]
         if t.one("SELECT 1 FROM twin_reviewed WHERE ref=? AND revision=?", *source):
-            continue
-        if not r.text or len(r.text) > 1200:
             continue
         t.links.append(source)
         t.metrics.record("teaching", event=t.token)

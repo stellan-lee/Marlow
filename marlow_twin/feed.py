@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 
@@ -23,15 +24,27 @@ def synchronize(runtime, check=False):
         if not runtime.settings.current():
             raise PermissionError("配置已变化，请先重启。")
         links = mem.db.execute("SELECT family,ref,revision FROM twin_links").fetchall()
-        current = idx.valid_links([(ref, rev) for _, ref, rev in links])
+        # Unconfirmed teaching may already have a raw excerpt in a preview.
+        # Even with no committed lessons, purge stale excerpts and queued replies.
+        referenced = {(ref, rev) for _, ref, rev in links}
+        for (stamp,) in mem.db.execute(
+            """SELECT stamp FROM twin_previews UNION ALL
+            SELECT stamp FROM twin_turns WHERE state='ready'"""
+        ):
+            referenced.update(tuple(link) for link in json.loads(stamp)["links"])
+        current = idx.valid_links(referenced)
         expired = [
             (family, ref) for family, ref, rev in links if (ref, rev) not in current
         ]
         for family, _ in expired:
             mem.forget(family, expected_generation=mem.generation)
             mem.db.execute("DELETE FROM twin_links WHERE family=?", (family,))
-        if expired:
-            discard_dependencies(mem, memory=True, sources={ref for _, ref in expired})
+        if referenced - current:
+            discard_dependencies(
+                mem,
+                memory=runtime.settings if expired else None,
+                sources=referenced - current,
+            )
         result["lessons_withdrawn"] = len(expired)
     return result
 

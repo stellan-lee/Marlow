@@ -318,19 +318,23 @@ class Export:
         revoked = _bool(row.get("revoked", False)) or not _bool(
             row.get("visible", True)
         )
-        raw_revision = next(
-            (
-                row[k]
-                for k in ("revision", "revision_id", "update_time")
-                if row.get(k) is not None
-            ),
-            None,
-        )
-        if deleted or (revoked and raw_revision is None):
-            # Final withdrawal, including revocation with no usable ordering.
+        if deleted:
             return SourceRow(key, _MAX_REV, kind, chat=chat)
-        created = _number(row.get("create_time") or 0)
-        revision = _number(raw_revision) if raw_revision is not None else created
+        # Some exports use zero for an unset update time. Never treat corrupt
+        # or negative values as missing and silently switch revision clocks.
+        revision = 0
+        for field in ("revision", "revision_id", "update_time"):
+            if row.get(field) is not None:
+                revision = _number(row[field])
+                if revision:
+                    break
+        if revoked and not revision:
+            # Creation time cannot order a later access revocation.
+            return SourceRow(key, _MAX_REV, kind, chat=chat)
+        created = (
+            _number(row["create_time"]) if row.get("create_time") is not None else 0
+        )
+        revision = revision or created
         _require(revision > 0)
         if (
             revoked
@@ -363,6 +367,29 @@ class Export:
             _text(row.get("thread_id") or row.get("root_id") or "", 512),
             _text(row.get("parent_id") or "", 512),
         )
+
+    def _check_empty_table(self, columns: set[str]) -> None:
+        # No row will pass through normalize(). A renamed or placeholder table
+        # must not authorize wholesale retirement of every linked lesson.
+        roots = {path.partition(".")[0] for path in self.fields.values()}
+        names = columns | self.fields.keys()
+        message = (
+            self.chats
+            and {"message_id", "chat_id"} <= names
+            and (names & {"text", "content", "body"})
+        )
+        document = (
+            self.documents
+            and "document_id" in names
+            and (names & {"text", "content", "raw_content"})
+        )
+        if not (
+            roots <= columns
+            and (self.tenant_scoped or names & {"tenant", "tenant_key", "sender"})
+            and names & {"revision", "revision_id", "update_time", "create_time"}
+            and (message or document)
+        ):
+            raise IndexUnavailable("飞书空表与导出配置不符，请检查字段后重新同步")
 
     def rows(self, cache_dir: Path, cursor: Cursor) -> Iterator[dict]:
         if self.format == "jsonl":
@@ -431,7 +458,15 @@ class Export:
                     is not None
                 )
                 db.row_factory = sqlite3.Row
-                for record in db.execute(f'SELECT * FROM main."{self.table}"'):
+                records = db.execute(f'SELECT * FROM main."{self.table}"')
+                first = records.fetchone()
+                if first is None:
+                    self._check_empty_table({
+                        column[0] for column in records.description
+                    })
+                    return
+                yield dict(first)
+                for record in records:
                     yield dict(record)
 
     def signature(self) -> tuple:
