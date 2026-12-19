@@ -66,6 +66,7 @@ def _runner(store: GroupAccessStore, *, is_admin: bool = True):
         }
     )
     adapter = SimpleNamespace(
+        enrich_authorized_event=AsyncMock(side_effect=lambda event: event),
         is_group_administrator=AsyncMock(return_value=is_admin),
         enforces_own_access_policy=False,
     )

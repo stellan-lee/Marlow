@@ -64,6 +64,7 @@ def _make_runner(*, platform_extra: dict | None = None,
         }
     )
     adapter = MagicMock()
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     adapter.send = AsyncMock()
     runner.adapters = {platform: adapter}
     runner._voice_mode = {}
@@ -502,8 +503,11 @@ async def test_gating_isolated_per_platform():
         }
     )
     runner.adapters = {
-        Platform.DISCORD: MagicMock(send=AsyncMock()),
-        Platform.TELEGRAM: MagicMock(send=AsyncMock()),
+        platform: MagicMock(
+            send=AsyncMock(),
+            enrich_authorized_event=AsyncMock(side_effect=lambda event: event),
+        )
+        for platform in (Platform.DISCORD, Platform.TELEGRAM)
     }
     runner._voice_mode = {}
     runner.hooks = SimpleNamespace(

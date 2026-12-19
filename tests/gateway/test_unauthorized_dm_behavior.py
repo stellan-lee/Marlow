@@ -49,6 +49,7 @@ def _make_runner(platform: Platform, config: GatewayConfig):
     runner = object.__new__(GatewayRunner)
     runner.config = config
     adapter = SimpleNamespace(send=AsyncMock())
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     runner.adapters = {platform: adapter}
     runner.pairing_store = MagicMock()
     runner.pairing_store.is_approved.return_value = False
