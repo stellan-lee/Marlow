@@ -542,3 +542,61 @@ def test_greeting_and_controls_do_not_count_as_reviews(trial):
         assert "初审" in s.a(message)
     assert not s.model.calls
     assert "受理 0 件" in s.own("周报 0")
+
+
+def test_handoff_includes_every_consented_fact_even_after_seven_turns(trial):
+    s = trial
+    facts = [f"条件{i} 使用旧流程" for i in range(1, 10)]
+    code = re.search(r"初审建议 · ([a-f0-9]{8})", s.a(facts[0]))[1]
+    for fact in facts[1:]:
+        assert code in s.a(f"继续 {code} {fact}")
+    consent = s.a("转交")
+    assert "\n".join(facts) in consent
+    assert "已放入" in s.a(confirm(consent))
+    s.a(f"继续 {code} 不提交的补充")
+    received = s.reopen().local("收件箱 " + code)
+    assert "\n".join(facts) in received
+    assert "不提交" not in received
+
+
+def test_unknown_topic_on_provider_failure_cannot_amend_prior_case(trial):
+    s = trial
+    release(s, teach(s))
+    first = re.search("初审建议 · ([a-f0-9]{8})", s.a("原先断联"))[1]
+
+    def fail(_):
+        raise ProviderError("timeout")
+
+    s.model.hook = fail
+    second = s.a("另一个项目的故障")
+    assert "单独记录" in second and first not in second
+    assert "另一个项目" not in s.a("转交 " + first)
+    assert first in s.a(f"继续 {first} 上一件的补充")
+    first_share = s.a("转交 " + first)
+    assert "原先断联" in first_share and "上一件的补充" in first_share
+    assert "另一个项目" not in first_share and "受理 2 件" in s.own("周报 0")
+
+
+def test_cross_session_work_search_is_literal_scoped_and_revocable(trial):
+    s = trial
+    code = re.search(
+        "初审建议 · ([a-f0-9]{8})", s.a("原话" * 200 + "FAN-27%_ 单独离线")
+    )[1]
+    for i in range(10):
+        s.a(f"新问题 普通事项{i}")
+    assert code not in s.a("进度")
+    assert code not in s.b("找事项 FAN-27")
+    assert code not in s.own("找事项 FAN-27")
+    assert code not in s.a("找事项 %__")
+    assert code not in s.rt.local("找事项 FAN-27", principal="a")
+    reopened = s.reopen()
+    hit = reopened.local("进度 fan-27%_", principal="a", route="dm-a")
+    assert code in hit and "单独离线" in hit
+    assert "普通事项9" in s.a("转交")
+    assert code in s.a("继续 " + code)
+    assert "已更新" in s.a(confirm(s.a("更新背景 当前情况已变化")))
+    assert code in s.a("找事项 单独离线")
+    assert "单独离线" not in s.a("转交")
+    assert "已清除" in s.a(confirm(s.a("清除")))
+    assert code not in s.a("找事项 单独离线")
+    assert not s.model.calls

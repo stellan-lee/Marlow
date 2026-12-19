@@ -15,7 +15,8 @@ CHOICES = {
 }
 GUEST_HELP = """我是 Marlow，提供 AI 初审建议。直接发来你想解决的问题、现状和方案，有缺口我会追问。
 同一件事可以接着补充。要另开一件，请发「新问题 + 需求」。
-发「进度」找回事项，「继续 编号」切换，「采纳」「还缺信息」「返工」反馈结果。
+发「进度」看最近事项，「找事项 关键词」查过往提问，「继续 编号」切换。
+发「采纳」「还缺信息」「返工」反馈结果。
 发「转交」先预览给本人的内容。需要你单独确认才进入收件箱。"""
 FOOT = "为什么 · 采纳 · 还缺信息 · 返工 · 转交"
 
@@ -26,7 +27,7 @@ def ask(t: Turn, request: str, complete, *, new=False, force=False):
     case = None if new else t.current_case()
     if force:
         prefix, _, tail = request.partition(" ")
-        if len(prefix) == 8 and tail and prefix.isalnum():
+        if len(prefix) == 8 and tail and all(x in "0123456789abcdef" for x in prefix):
             case = t.current_case(prefix)
             request = tail
     if not case and force:
@@ -84,14 +85,19 @@ def ask(t: Turn, request: str, complete, *, new=False, force=False):
 
     def fail(reason):
         # A failed request is still part of the pilot denominator.
-        decision = context.Decision("unanswered", thread="continue" if case else "new")
+        # If classification failed we have no evidence that this text belongs
+        # with the selected work. Only a deliberate continuation can append.
+        decision = context.Decision(
+            "unanswered", thread="continue" if force and case else "new"
+        )
         code = t.record(request, case, decision)
         footer = (
             "可发「记忆」查看判断，或「教我 条件 | 做法 | 原因」。"
             if t.owner
             else f"发「继续 {code} 补充内容」或「转交」。"
         )
-        return f"事项 {code} 已记录，还没有形成建议。{reason}\n{footer}"
+        scope = "已单独记录，未并入上一件事" if case and not force else "已记录"
+        return f"事项 {code} {scope}，还没有形成建议。{reason}\n{footer}"
 
     def infer():
         if force and not cards and not t.owner:
@@ -129,6 +135,32 @@ def _description(t, case):
     return f"{case['code']} · {step} · {text[0][:65] if text else ''}"
 
 
+def find(t: Turn, query: str):
+    """Search this reader's own facts, including retained pre-refresh history."""
+    if not 1 <= len(query) <= 100:
+        raise Reject("发「找事项 关键词」查自己提过的问题。关键词最多 100 字。")
+    rows = t.db.execute(
+        """SELECT c.code, f.fact, instr(lower(f.fact),lower(?)) AS hit
+           FROM twin_cases c JOIN twin_facts f ON f.code=c.code
+           WHERE c.scope=? AND f.rev=(
+               SELECT max(rev) FROM twin_facts
+               WHERE code=c.code AND instr(lower(fact),lower(?))>0
+           )
+           ORDER BY c.updated DESC,c.rowid DESC LIMIT 9""",
+        (query, t.scope, query),
+    ).fetchall()
+    if not rows:
+        return "没有匹配的事项。试试更短的关键词，或发「进度」查看最近事项。"
+    lines = []
+    for row in rows[:8]:
+        t.depends.add(row["code"])
+        start = max(0, row["hit"] - 20)
+        snippet = row["fact"][start : start + 125].replace("\n", " ")
+        lines.append(f"{row['code']} · {snippet}")
+    tail = "\n还有更多匹配，请加长关键词。" if len(rows) > 8 else ""
+    return "历史提问 · 发「继续 编号」查看当前进度\n" + "\n".join(lines) + tail
+
+
 def progress(t: Turn, code: str):
     if code:
         case = _select(t, code)
@@ -147,9 +179,13 @@ def progress(t: Turn, code: str):
     if not rows:
         return "还没有事项。把你要解决的问题直接发给我。"
     current = t.current_case()
-    return "最近事项 · 发「继续 编号」查看详情\n" + "\n".join(
-        ("→ " if current and r["code"] == current["code"] else "") + _description(t, r)
-        for r in rows
+    return (
+        "最近事项 · 发「继续 编号」查看详情，或「找事项 关键词」查历史\n"
+        + "\n".join(
+            ("→ " if current and r["code"] == current["code"] else "")
+            + _description(t, r)
+            for r in rows
+        )
     )
 
 
@@ -202,7 +238,7 @@ def inbox(t: Turn, arg):
             raise Reject("没有这件已获同意的事项。")
         return (
             f"{arg} · 对方已同意转交\n"
-            + "\n".join(t.facts(row, shared=True))
+            + "\n".join(t.facts(row, limit=100, shared=True))
             + f"\n可发「答复 {arg} 建议」。"
         )
     rows = t.db.execute(

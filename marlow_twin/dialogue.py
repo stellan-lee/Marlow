@@ -209,6 +209,8 @@ def dispatch(t: Turn, complete):
         return "已结束本次预览，未更新判断。"
     if cmd in ("进度", "继续") and (not arg or re.fullmatch("[a-f0-9]{8}", arg)):
         return cases.progress(t, arg)
+    if cmd in ("找事项", "查事项", "进度"):
+        return cases.find(t, arg)
     if cmd == "更新背景":
         return cases.refresh(t, arg)
     if cmd == "清除":
