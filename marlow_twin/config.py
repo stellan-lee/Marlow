@@ -47,6 +47,18 @@ def _private(path: Path) -> None:
         raise PermissionError("请使用本人持有的私有普通文件，权限 0600")
 
 
+def check_private_env(home: Path) -> None:
+    path = home / ".env"
+    try:
+        _private(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        raise PermissionError(
+            "请检查当前档案的 .env，使用本人持有的普通文件，权限 0600。"
+        ) from None
+
+
 @dataclass(frozen=True)
 class Settings:
     home: Path
@@ -64,6 +76,14 @@ class Settings:
     @property
     def database(self) -> Path:
         return self.home / "twin" / "memory.sqlite3"
+
+    @property
+    def command(self) -> str:
+        if self.home.parent.name == "profiles" and re.fullmatch(
+            r"[a-z0-9][a-z0-9_-]{0,63}", self.home.name
+        ):
+            return f"marlow -p {self.home.name} twin"
+        return "marlow twin"
 
     def identity(self, name: str) -> str:
         if name == self.owner:
@@ -152,6 +172,7 @@ def is_twin_profile(home: Path | None = None) -> bool:
 
 def load(home: Path | None = None) -> Settings:
     home = (home or get_marlow_home()).resolve()
+    check_private_env(home)
     path = home / "twin.json"
     _private(path)
     state = path.stat()
@@ -174,6 +195,13 @@ def initialize(data: dict, home: Path | None = None) -> Settings:
     settings = _settings(home, data)
     if settings.database.exists():
         raise FileExistsError("该档案已有数据，请复核配置后继续")
+    check_private_env(home)
+    # Restrict only a just-activated named profile, never an arbitrary
+    # operator-specified MARLOW_HOME or a shared workspace.
+    if home.parent.name == "profiles" and os.name != "nt" and not is_twin_profile(home):
+        if home.stat().st_uid != os.geteuid():
+            raise PermissionError("请使用本人持有的独立档案目录。")
+        home.chmod(0o700)
     # No overwrite. A reader may see the complete file or no configuration.
     fd, name = tempfile.mkstemp(dir=home, prefix=".twin-")
     try:

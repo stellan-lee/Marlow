@@ -214,12 +214,17 @@ _apply_profile_override()
 # Load .env from ~/.marlow/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
 from marlow_cli.config import get_marlow_home
-from marlow_twin.config import is_twin_profile
+from marlow_twin.config import check_private_env, is_twin_profile
 from marlow_cli.env_loader import load_marlow_dotenv
 
-load_marlow_dotenv(
-    project_env=None if is_twin_profile(get_marlow_home()) else PROJECT_ROOT / ".env"
-)
+if is_twin_profile(get_marlow_home()):
+    try:
+        check_private_env(get_marlow_home())
+    except OSError:
+        raise SystemExit("Marlow · 请核对当前档案的 .env 所有权和 0600 权限。") from None
+    load_marlow_dotenv(project_env=None)
+else:
+    load_marlow_dotenv(project_env=PROJECT_ROOT / ".env")
 
 # Bridge security.redact_secrets from config.yaml → MARLOW_REDACT_SECRETS env
 # var BEFORE marlow_logging imports agent.redact (which snapshots the flag at

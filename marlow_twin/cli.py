@@ -163,13 +163,37 @@ def _manage(rt, args):
     with rt.session() as mem, mem.atomic():
         op = args.operation
         if op == "deliveries":
-            return [
-                dict(r)
-                for r in mem.db.execute(
-                    """SELECT token,state,updated FROM twin_turns WHERE state IN ('sending','unknown')
-                   ORDER BY seq DESC LIMIT 100"""
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            records = []
+            zone = ZoneInfo(rt.settings.timezone)
+            for row in mem.db.execute(
+                """SELECT token,state,updated,work_id,actor,fingerprint,route='local' AS local
+                FROM twin_turns WHERE state IN ('sending','unknown')
+                ORDER BY seq DESC LIMIT 100"""
+            ):
+                same_binding = row["fingerprint"] == rt.settings.fingerprint
+                records.append(
+                    dict(
+                        token=row["token"],
+                        state=row["state"],
+                        updated=row["updated"],
+                        updated_at=datetime.fromtimestamp(
+                            row["updated"], zone
+                        ).isoformat(),
+                        work_id=row["work_id"],
+                        member=row["actor"] if same_binding else None,
+                        channel="local"
+                        if row["local"]
+                        else (
+                            rt.settings.gateway.get("platform", "dm")
+                            if same_binding
+                            else "previous"
+                        ),
+                    )
                 )
-            ]
+            return records
         if op == "reconcile":
             if not mem.db.execute(
                 """UPDATE twin_turns SET state=?,updated=? WHERE token=? AND state IN ('sending','unknown')""",
@@ -241,8 +265,8 @@ def _run(args):
             )
         return (
             f"已启用独立档案 · {cfg.project}。配置保存在本档案的 twin.json。\n"
-            "如需导入旧记忆，请在首次聊天前运行 twin import。\n"
-            "设置 MARLOW_TWIN_API_KEY 后可用自然语言初审。输入 marlow twin 进入私聊。"
+            f"如需导入旧记忆，请在首次聊天前运行 {cfg.command} import --from-db 旧库路径。\n"
+            f"设置 MARLOW_TWIN_API_KEY 后可用自然语言初审。输入 {cfg.command} 进入私聊。"
         )
     if op == "inspect-index":
         from .index import inspect_sqlite
@@ -278,7 +302,7 @@ def _run(args):
         return rt.local(body, principal=args.as_guest)
     if op in ("chat", None):
         if not sys.stdin.isatty():
-            raise ValueError("管道输入请用 marlow twin ask -")
+            raise ValueError(f"管道输入请用 {cfg.command} ask -")
         print(
             f"Marlow · {cfg.project} · 本人私聊\n直接发需求，或发「教我」加一段做法。帮助 / 进度 / 退出"
         )

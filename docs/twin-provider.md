@@ -8,6 +8,12 @@ Twin makes one text-only [Responses request](https://developers.openai.com/api/d
 2. Give the Twin process its own project key through `MARLOW_TWIN_API_KEY`. Keep it out of commands, chats, configuration committed to Git and shared logs. Select an accessible model that supports [strict structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs). Pin the evaluated snapshot when available. The API project pays for these requests.
 3. Use synthetic data for the first call. Confirm the authorized recipient, project and visible sources in an isolated profile before allowing customer or colleague data out of the host. Network access requires a direct TLS route to the API. The default HTTP client ignores ambient proxy and certificate overrides.
 
+### Which text leaves the host
+
+A private review can include the request, the active case facts and **all active project judgments in the owner's view**, including conditions, exceptions, private instructions and reasons. This includes judgments the owner has confirmed from a Feishu source. Disabling `history_to_model` only disables a separate lookup of original teaching text. If enabled, the second request can include up to four short historical excerpts. A guest review uses that guest's own case and the approved conditions, exceptions and wording for that reader.
+
+Structured teaching with separators, memory listings, local search, progress and confirmations work offline. Freeform teaching sends the text to the selected model. Extracting a Feishu passage requires confirmation of the exact excerpt before processing and another approval before saving. Do not enable model review for material that cannot leave the host.
+
 ### Verify credentials separately from memory
 
 The optional probe below sends one synthetic request to the **paid API**. Run it from the installed environment with the API key already injected. Set `PROBE_MODEL_ID` to an approved model. The probe prints the result of the check and reports usage. It opens no memory database and sends no messages to colleagues.

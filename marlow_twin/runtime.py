@@ -93,7 +93,13 @@ class Runtime:
                 ).fetchone()
             ):
                 raise ValueError(
-                    "上次本机请求仍待处理。运行 marlow twin recover 取回，或加 --discard 放弃。"
+                    f"上次本机请求仍待处理。运行 {self.settings.command} recover"
+                    + (
+                        f" --as-guest {principal}"
+                        if principal != self.settings.owner
+                        else ""
+                    )
+                    + " 取回，或加 --discard 放弃。"
                 )
             db.execute("DELETE FROM twin_previews WHERE expires<=?", (now,))
             db.execute(

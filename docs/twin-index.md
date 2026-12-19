@@ -6,10 +6,10 @@
 
 在已安装 [Marlow Memory Engine](twin-memory.md) 的环境里操作。以下命令使用当前档案。示例的档案所有者为 `owner`，项目为 `pilot`。如需导入旧记忆库，请在首次同步或聊天之前完成。
 
-1. 若已有 SQLite 索引，先运行 `marlow twin inspect-index /absolute/path/to/export.sqlite3`。它只检查指定文件的表名和列名，返回 `fields` 建议及 `missing` 提示，不读取业务记录，不改配置。只支持已完成的普通表快照。若有活动 WAL，请从上游应用导出一致性备份，保留日志文件。
+1. 若已有 SQLite 索引，先运行 `marlow -p review twin inspect-index /absolute/path/to/export.sqlite3`。它只检查指定文件的表名和列名，返回 `fields` 建议及 `missing` 提示，不读取业务记录，不改配置。只支持已完成的普通表快照。若有活动 WAL，请从上游应用导出一致性备份，保留日志文件。
 2. 在当前档案的 `twin.json` 旁创建 `twin-index.json`。在 macOS 或 Linux 上用 `chmod 600` 保护配置。文件的 `owner`、`project` 必须和档案一致。显式指定允许读取的会话和文档 ID，至少一项。不要使用通配符。
-3. 在导出任务成功结束后运行 `marlow twin sync`。接到每日任务的最后一步即可。`sync --check` 只尝试读本机缓存，最多统计最近 5 条。
-4. 本机运行 `marlow twin ask '飞书 网关'`，或者在已绑定的本人私聊里发「飞书 网关」。搜索结果中「提炼」一行可以原样复制，末尾数字是从 0 起算的字符位置。一次最多预览 1,200 字，确认码只对这次预览生效。核对失败时发「取消」。私聊预览也会经过对应聊天平台，敏感材料请在本地终端核对。
+3. 在导出任务成功结束后运行 `marlow -p review twin sync`。接到每日任务的最后一步即可。`sync --check` 只尝试读本机缓存，最多统计最近 5 条。
+4. 本机运行 `marlow -p review twin ask '飞书 网关'`，或者在已绑定的本人私聊里发「飞书 网关」。搜索结果中「提炼」一行可以原样复制，末尾数字是从 0 起算的字符位置。一次最多预览 1,200 字，确认码只对这次预览生效。核对失败时发「取消」。私聊预览也会经过对应聊天平台，敏感材料请在本地终端核对。
 
 ### 让网关自动跟进
 
