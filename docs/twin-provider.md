@@ -70,3 +70,9 @@ This adapter implements the API-key flow only. Do not substitute a ChatGPT or Co
 ## Offline checks
 
 Run `scripts/run_tests.sh tests/twin/test_provider.py`. The suite drives a loopback HTTP server with synthetic twenty-record packets and uses a transport double for failures. The successful request body and response fixture were also checked offline against the published [OpenAPI 3.1 document](https://github.com/openai/openai-openapi/blob/a87fd4c77133a1d3142804403c8c277d9bfe85e4/openapi.json), using its `CreateResponse` and `Response` schemas. These checks exercise the wire format. Account access and live model quality require independent validation.
+
+## Context capacity
+
+The default path uses one review request with up to 36 whole judgments and at most 24 KiB of compact JSON. An authorized private review may use a second request for history. If the complete judgments do not fit, the first request instead lists **every** visible condition and exception, without the actions or reasons. Up to 160 such entries must all fit in 24 KiB. Each identifier must occur exactly once in the proposed partition. The host includes sibling conditions together and rechecks the selected entries in the normal full review. The two steps must agree on continuation. That second step cannot request history or initiate a third call.
+
+An incomplete inventory, excess size or missing evidence prevents an automatic answer. No entry is silently truncated to meet these limits. This is a byte and coverage check. The model can still misclassify a condition as unrelated. Validate large projects with subject-matter reviewers. The engine can store and search more material than fits a single review. Use separate project profiles when appropriate.

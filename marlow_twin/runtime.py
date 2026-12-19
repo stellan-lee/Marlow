@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 from . import dialogue
 from .config import Settings, digest, prepare_database
-from .context import Incomplete
+from .context import Capacity, Incomplete
 from .ledger import Reject, Turn, Work, schema
 from .index_source import IndexUnavailable
 from .memory import AudienceDenied, Memory, MemoryConflict
@@ -237,6 +237,12 @@ class Runtime:
                     "模型尚未配置。请在档案里设置 MARLOW_TWIN_API_KEY。"
                     if t.owner and exc.code == "config"
                     else "模型暂不可用，请稍后重试。"
+                )
+            except Capacity:
+                error = (
+                    "当前材料超出一次能核对的范围。请精简背景，或用「记忆」查看并暂停不再适用的判断。"
+                    if t.owner
+                    else "这次材料较多，没能完整核对。请拆成一个具体问题，或发「转交」。"
                 )
             except (ValueError, PermissionError):
                 error = "这次未能核对完整依据。请补充必要背景或缩小问题范围。"
