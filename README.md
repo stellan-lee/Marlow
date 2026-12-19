@@ -12,7 +12,9 @@
 
 **An AI agent with persistent memory, local tools, and messaging integrations.** Marlow searches past conversations, uses reusable skills, and can create skills at your request. Run it locally, on a cloud VM, or through a messaging gateway.
 
-All inference runs through a compatible Codex app-server in a Marlow-managed profile. Marlow uses the binary selected by `runtime.codex.binary` or finds the Codex CLI on PATH. It checks the runtime configuration and protocol at startup. Use native Codex authentication or a Codex Responses provider with tool support. [Compatibility requirements](docs/architecture/codex-runtime-compatibility.md) · [Configuration and migration](docs/architecture/phase-2-validation.md)
+**[Marlow Twin · 同事怎么问、负责人怎么教](docs/twin.md)** is an opt-in profile for first-pass reviews in private Feishu or Telegram chats. It uses Marlow Memory Engine 0.3.0 and a direct model adapter. Operators need the separate private engine package. [安装与试用](docs/twin-install.md) · [飞书索引](docs/twin-index.md) · [Verification](docs/twin-validation.md)
+
+For standard work profiles, inference runs through a compatible Codex app-server in a Marlow-managed profile. Marlow uses the binary selected by `runtime.codex.binary` or finds the Codex CLI on PATH. It checks the runtime configuration and protocol at startup. Use native Codex authentication or a Codex Responses provider with tool support. [Compatibility requirements](docs/architecture/codex-runtime-compatibility.md) · [Configuration and migration](docs/architecture/phase-2-validation.md)
 
 <table>
 <tr><td><b>Scriptable command line</b></td><td>Run a single query with image input and session history, or use a stdout-only invocation in a script.</td></tr>
@@ -26,7 +28,7 @@ All inference runs through a compatible Codex app-server in a Marlow-managed pro
 
 ---
 
-## Quick Install
+## Quick Install for the Work Agent
 
 ### Linux and macOS
 
@@ -67,7 +69,7 @@ Use `marlow --help`, `marlow setup`, and the guides in this repository for confi
 
 ---
 
-## Memory
+## Work Agent Memory
 
 Marlow provides persistent, scoped Markdown files that the agent can search,
 read, edit, and organize through its file tools. Ask it to remember, correct,
