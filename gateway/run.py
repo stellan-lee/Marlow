@@ -787,8 +787,13 @@ _marlow_home = get_marlow_home()
 # User-managed env files should override stale shell exports on restart.
 from dotenv import load_dotenv  # noqa: F401  # backward-compat for tests that monkeypatch this symbol
 from marlow_cli.env_loader import load_marlow_dotenv
+from marlow_twin.config import is_twin_profile
 _env_path = _marlow_home / '.env'
-load_marlow_dotenv(marlow_home=_marlow_home, project_env=Path(__file__).resolve().parents[1] / '.env')
+# Twin credentials belong to the selected profile or its process, never
+# the checkout's developer .env or the legacy YAML-to-environment bridge.
+_twin_profile = is_twin_profile(_marlow_home)
+_gateway_project_env = None if _twin_profile else Path(__file__).resolve().parents[1] / ".env"
+load_marlow_dotenv(marlow_home=_marlow_home, project_env=_gateway_project_env)
 
 
 def _reload_runtime_env_preserving_config_authority() -> None:
@@ -801,7 +806,7 @@ def _reload_runtime_env_preserving_config_authority() -> None:
     """
     load_marlow_dotenv(
         marlow_home=_marlow_home,
-        project_env=Path(__file__).resolve().parents[1] / '.env',
+        project_env=_gateway_project_env,
     )
 
     config_path = _marlow_home / 'config.yaml'
@@ -827,7 +832,7 @@ _DOCKER_MEDIA_OUTPUT_CONTAINER_PATHS = {"/output", "/outputs"}
 # Bridge config.yaml values into the environment so os.getenv() picks them up.
 # config.yaml is authoritative for terminal settings — overrides .env.
 _config_path = _marlow_home / 'config.yaml'
-if _config_path.exists():
+if not _twin_profile and _config_path.exists():
     try:
         import yaml as _yaml
         with open(_config_path, encoding="utf-8") as _f:
@@ -16045,6 +16050,23 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         remove_pid_file,
         terminate_pid,
     )
+    # A twin profile has its own authority and text-only delivery path.
+    # Validate before --replace. Invalid or local-only profiles must never
+    # silently use the legacy agent and its default routes.
+    twin = None
+    if is_twin_profile(get_marlow_home()):
+        try:
+            from marlow_twin.config import load as load_twin
+            from marlow_twin.gateway import TwinGateway
+
+            twin = TwinGateway(load_twin())
+        except Exception:
+            logger.error(
+                "孪生档案或私聊绑定无效。请在本档案运行 twin doctor，"
+                "未绑定时运行 twin pair --help。"
+            )
+            return False
+
     existing_pid = get_running_pid()
     if existing_pid is not None and existing_pid != os.getpid():
         if replace:
@@ -16162,7 +16184,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         if _stderr_level < logging.getLogger().level:
             logging.getLogger().setLevel(_stderr_level)
 
-    runner = GatewayRunner(config)
+    runner = twin if twin is not None else GatewayRunner(config)
 
     # Track whether an unexpected signal initiated the shutdown. When an
     # unexpected SIGTERM kills the gateway, we exit non-zero so service
@@ -16346,6 +16368,27 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         return False
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
+
+    if twin is not None or is_twin_profile(get_marlow_home()):
+        try:
+            if twin is None:
+                # A concurrent twin init may have completed while this
+                # process was waiting for the previous gateway to stop.
+                logger.error("Profile changed during startup. Please restart the gateway.")
+                return False
+            success = await twin.serve()
+            if twin.restart_requested:
+                raise SystemExit(GATEWAY_SERVICE_RESTART_EXIT_CODE)
+            return success and not _signal_initiated_shutdown
+        finally:
+            _planned_stop_watcher_stop.set()
+            _planned_stop_watcher_thread.join(timeout=2)
+            remove_pid_file()
+            release_gateway_runtime_lock()
+
+    # Only the existing runner reaches the legacy startup path.
+    from typing import cast
+    runner = cast(GatewayRunner, runner)
 
     # MCP tool discovery — run in an executor so the asyncio event loop
     # stays responsive even when a configured MCP server is slow or

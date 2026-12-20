@@ -50,6 +50,7 @@ def _make_runner(platform: Platform):
     runner = object.__new__(GatewayRunner)
     runner.config = config
     adapter = SimpleNamespace(send=AsyncMock())
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     runner.adapters = {platform: adapter}
     runner.pairing_store = MagicMock()
     runner.pairing_store.is_approved.return_value = False
@@ -94,7 +95,7 @@ async def test_hook_rewrite_replaces_event_text(monkeypatch):
             return [{"action": "rewrite", "text": "REWRITTEN"}]
         return []
 
-    async def _capture(event, source, _quick_key, _run_generation):
+    async def _capture(event, source, _quick_key, _run_generation, stateless_thread=False):
         seen_text["value"] = event.text
         seen_text["raw"] = event.raw_user_message
         return "ok"
@@ -165,7 +166,7 @@ async def test_internal_events_bypass_hook(monkeypatch):
         called["count"] += 1
         return [{"action": "skip"}]
 
-    async def _capture(event, source, _quick_key, _run_generation):
+    async def _capture(event, source, _quick_key, _run_generation, stateless_thread=False):
         return "ok"
 
     monkeypatch.setattr("marlow_cli.plugins.invoke_hook", _fake_hook)

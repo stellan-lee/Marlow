@@ -16,6 +16,7 @@ import tomllib
 from dataclasses import dataclass
 from typing import Mapping
 
+from agent.profile_privacy import protects_twin
 from marlow_constants import get_marlow_home
 
 # Codex owns inference configuration; executable extensions and permission
@@ -309,6 +310,7 @@ class CodexEnvironment:
                 not path.is_relative_to(workspace_base)
                 and (
                     path.is_relative_to(profile.parent)
+                    or protects_twin(profile.parent.parent, path, include_parents=True)
                     or any(
                         path.is_relative_to(profile.parent.parent / name)
                         for name in ("memories", "memory-workspaces", "memory-migration")

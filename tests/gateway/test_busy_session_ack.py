@@ -78,6 +78,7 @@ def _make_runner():
 def _make_adapter(platform_val="telegram"):
     """Build a minimal adapter mock."""
     adapter = MagicMock()
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     adapter._pending_messages = {}
     adapter._send_with_retry = AsyncMock()
     adapter.config = MagicMock()

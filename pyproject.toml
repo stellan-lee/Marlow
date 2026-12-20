@@ -102,7 +102,7 @@ plugins = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["agent", "agent.*", "tools", "tools.*", "marlow_cli", "marlow_cli.*", "gateway", "gateway.*", "cron", "cron.*", "plugins", "plugins.*"]
+include = ["marlow_twin", "marlow_twin.*", "agent", "agent.*", "tools", "tools.*", "marlow_cli", "marlow_cli.*", "gateway", "gateway.*", "cron", "cron.*", "plugins", "plugins.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

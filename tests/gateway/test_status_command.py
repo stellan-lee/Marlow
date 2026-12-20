@@ -38,6 +38,7 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
         platforms={platform: PlatformConfig(enabled=True, token="***")}
     )
     adapter = MagicMock()
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     adapter.send = AsyncMock()
     runner.adapters = {platform: adapter}
     runner._voice_mode = {}
@@ -425,6 +426,9 @@ async def test_handle_message_stale_result_keeps_newer_generation_callback(monke
     class _Adapter:
         def __init__(self):
             self._post_delivery_callbacks = {}
+
+        async def enrich_authorized_event(self, event):
+            return event
 
         async def send(self, *args, **kwargs):
             return None

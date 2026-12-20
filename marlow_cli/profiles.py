@@ -30,6 +30,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import List, Optional
 
 from agent.bundled_skills import NO_BUNDLED_SKILLS_MARKER
+from agent.profile_privacy import (
+    TWIN_ROOTS, protects_twin, twin_feed_files, twin_feed_path, twin_root_entry,
+)
 from agent.skill_utils import is_excluded_skill_path
 
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -109,9 +112,10 @@ def _clone_all_copytree_ignore(source_dir: Path):
     """
     source_resolved = source_dir.resolve()
     is_default_source = source_resolved == _get_default_marlow_home().resolve()
+    private_entries = _private_profile_ignore(source_dir)
 
     def _ignore(directory: str, names: List[str]) -> List[str]:
-        ignored = list(_private_memory_symlinks(source_dir, Path(directory), names))
+        ignored = list(private_entries(directory, names))
         for entry in names:
             # Universal exclusions at any depth.
             if (
@@ -136,24 +140,67 @@ def _clone_all_copytree_ignore(source_dir: Path):
     return _ignore
 
 
-def _private_memory_symlinks(root: Path, directory: Path, names: list[str]) -> set[str]:
-    """Keep filesystem links from bypassing profile copy boundaries."""
+def _private_profile_ignore(root: Path):
+    """Exclude Twin state and aliases from both clone modes and portable exports."""
+    profile = root.resolve()
+    feeds = twin_feed_files(profile)
+    bound = any(os.path.lexists(root / name) for name in TWIN_ROOTS)
+    secrets = {".env", "auth.json"} if bound else set()
+    # A hardlink may have a public-looking name. Only exclude these inodes,
+    # leaving independent user files and ordinary linked projects intact.
+    linked = set()
+    if bound:
+        candidates = [path for path in feeds if path.is_relative_to(profile)]
+        candidates.extend(profile / name for name in secrets | TWIN_ROOTS)
+        for folder in (profile / "twin", profile / "twin-feishu"):
+            if folder.is_dir() and not folder.is_symlink():
+                candidates.extend(folder.rglob("*"))
+        for path in candidates:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and (info.st_nlink > 1 or path in feeds):
+                linked.add((info.st_dev, info.st_ino))
+
     protected = {"memory-workspaces", "memory-migration"}
-    inside_memory = bool(protected.intersection(directory.relative_to(root).parts[:1]))
-    ignored = set()
-    for name in names:
-        path = directory / name
-        if not path.is_symlink():
-            continue
-        if inside_memory or path.is_dir() or (directory == root and name in protected):
-            ignored.add(name)
-            continue
-        try:
-            if protected.intersection(path.resolve().parts):
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(root)
+        inside_memory = bool(protected.intersection(relative.parts[:1]))
+        ignored = set()
+        for name in names:
+            path = profile / relative / name
+            if path in feeds or (
+                not relative.parts and (twin_root_entry(name) or name.casefold() in secrets)
+            ):
                 ignored.add(name)
-        except (OSError, RuntimeError):
-            ignored.add(name)
-    return ignored
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (info.st_dev, info.st_ino) in linked:
+                ignored.add(name)
+            if not stat.S_ISLNK(info.st_mode):
+                continue
+            if inside_memory or path.is_dir() or (not relative.parts and name in protected):
+                ignored.add(name)
+                continue
+            try:
+                target = path.resolve()
+                if (
+                    protected.intersection(target.parts)
+                    or target.name.casefold() in {".env", "auth.json"}
+                    or target in feeds
+                    or protects_twin(profile, target)
+                ):
+                    ignored.add(name)
+            except (OSError, RuntimeError):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
 
 
 # Directories/files to exclude when exporting the default (~/.marlow) profile.
@@ -648,7 +695,7 @@ def _copy_profile_config(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def _copy_local_owner_memory(source_profile: Path, destination_profile: Path) -> None:
+def _copy_local_owner_memory(source_profile: Path, destination_profile: Path, ignore) -> None:
     from agent.memory_workspace import LOCAL_OWNER, memory_directory
 
     workspaces = source_profile / "memory-workspaces"
@@ -661,9 +708,7 @@ def _copy_local_owner_memory(source_profile: Path, destination_profile: Path) ->
         source,
         destination,
         dirs_exist_ok=True,
-        ignore=lambda directory, names: _private_memory_symlinks(
-            source_profile, Path(directory), names
-        ),
+        ignore=ignore,
     )
     destination.chmod(0o700)
 
@@ -687,11 +732,12 @@ def create_profile(
         Source profile to clone from. If ``None`` and clone_config/clone_all
         is True, defaults to the currently active profile.
     clone_all:
-        If True, do a full copytree of the source (all state).
+        If True, copy the source except runtime artifacts and private Twin state.
     clone_config:
         If True, copy config files (config.yaml, .env, SOUL.md), installed
         skills, and local owner memory from the source profile. The clone has
         no Gateway delegation to its owner's memory until explicitly configured.
+        Credentials in a Twin profile are never cloned.
     no_alias:
         If True, skip wrapper script creation.
     no_skills:
@@ -755,7 +801,8 @@ def create_profile(
 
         # Clone config files from source
         if source_dir is not None:
-            excluded = _private_memory_symlinks(source_dir, source_dir, _CLONE_CONFIG_FILES)
+            private_entries = _private_profile_ignore(source_dir)
+            excluded = private_entries(str(source_dir), _CLONE_CONFIG_FILES)
             for filename in _CLONE_CONFIG_FILES:
                 src = source_dir / filename
                 if filename not in excluded and src.exists():
@@ -780,11 +827,9 @@ def create_profile(
             if source_skills.is_dir() and not source_skills.is_symlink():
                 shutil.copytree(
                     source_skills, profile_dir / "skills", dirs_exist_ok=True,
-                    ignore=lambda directory, names: _private_memory_symlinks(
-                        source_dir, Path(directory), names
-                    ),
+                    ignore=private_entries,
                 )
-            _copy_local_owner_memory(source_dir, profile_dir)
+            _copy_local_owner_memory(source_dir, profile_dir, private_entries)
 
     # Seed a default SOUL.md so the user has a file to customize immediately.
     # Skipped when the profile already has one (from --clone / --clone-all).
@@ -1235,8 +1280,8 @@ def _default_export_ignore(root_dir: Path):
 def export_profile(name: str, output_path: str) -> Path:
     """Export a profile to a tar.gz archive.
 
-    Portable profile data includes active memory. Operator migration archives
-    stay in the source profile and may contain the complete session database.
+    Portable profile data includes legacy active memory. Twin identities, state,
+    raw index sources and operator migration archives stay in the source profile.
     Returns the output file path.
     """
     import tarfile
@@ -1249,10 +1294,11 @@ def export_profile(name: str, output_path: str) -> Path:
         raise FileNotFoundError(f"Profile '{canon}' does not exist.")
 
     portable_default_ignore = _default_export_ignore(profile_dir)
+    private_entries = _private_profile_ignore(profile_dir)
 
     def _ignore(directory: str, contents: list[str]) -> set[str]:
         directory_path = Path(directory)
-        ignored = _private_memory_symlinks(profile_dir, directory_path, contents)
+        ignored = private_entries(directory, contents)
         if directory_path == profile_dir:
             ignored.add("memory-migration")
         if canon == "default":
@@ -1407,6 +1453,12 @@ def import_profile(archive_path: str, name: Optional[str] = None) -> Path:
                 f"Profile archive root is missing or invalid: {archive_root}"
             )
 
+        if any(twin_root_entry(entry.name) for entry in extracted.iterdir()):
+            raise ValueError(
+                "This archive contains private Twin state. Export a fresh portable "
+                "profile and initialize a separate Twin with new bindings."
+            )
+
         for directory in ("memory-workspaces", "memory-migration"):
             protected = extracted / directory
             if protected.is_dir():
@@ -1450,6 +1502,13 @@ def rename_profile(old_name: str, new_name: str) -> Path:
         raise FileNotFoundError(f"Profile '{old_canon}' does not exist.")
     if new_dir.exists():
         raise FileExistsError(f"Profile '{new_canon}' already exists.")
+
+    feed = twin_feed_path(old_dir)
+    if feed and feed.is_absolute() and feed.resolve().is_relative_to(old_dir.resolve()):
+        raise ValueError(
+            "The Twin index uses an absolute path inside this profile. Change it "
+            "to a relative path in twin-index.json before renaming the profile."
+        )
 
     # 1. Stop gateway if running
     if _check_gateway_running(old_dir):

@@ -49,6 +49,7 @@ def _make_runner(session_entry: SessionEntry):
         platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")}
     )
     adapter = MagicMock()
+    adapter.enrich_authorized_event = AsyncMock(side_effect=lambda event: event)
     adapter.send = AsyncMock()
     adapter._pending_messages = {}
     runner.adapters = {Platform.TELEGRAM: adapter}

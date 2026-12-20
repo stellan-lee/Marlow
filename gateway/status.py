@@ -478,6 +478,17 @@ def remove_pid_file() -> None:
         pass
 
 
+def _darwin_process_start_us(pid: int) -> Optional[int]:
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        return round(psutil.Process(pid).create_time() * 1_000_000)
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return None
+
+
 def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, Any]] = None) -> tuple[bool, Optional[dict[str, Any]]]:
     """Acquire a machine-local lock keyed by scope + identity.
 
@@ -493,6 +504,9 @@ def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, 
         "metadata": metadata or {},
         "updated_at": _utc_now_iso(),
     }
+
+    if sys.platform == "darwin" and (metadata or {}).get("twin") is True:
+        record["twin_start_us"] = _darwin_process_start_us(record["pid"])
 
     existing = _read_json_file(lock_path)
     if existing is None and lock_path.exists():
@@ -515,9 +529,16 @@ def acquire_scoped_lock(scope: str, identity: str, metadata: Optional[dict[str, 
             return True, existing
 
         stale = existing_pid is None
-        if not stale:
+        if existing_pid is not None:
             if not _pid_exists(existing_pid):
                 stale = True
+            elif sys.platform == "darwin" and ("twin_start_us" in record or "twin_start_us" in existing):
+                # argv can be just a profile alias or a short-lived pairing command.
+                # Require positive evidence of PID reuse, including during upgrades
+                # from a lock that didn't record a start time.
+                previous = existing.get("twin_start_us")
+                current = _darwin_process_start_us(existing_pid)
+                stale = previous is not None and current is not None and previous != current
             else:
                 current_start = _get_process_start_time(existing_pid)
                 if (

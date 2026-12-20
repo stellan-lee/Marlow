@@ -6,6 +6,7 @@ Handles: marlow gateway [run|start|stop|restart|status|install|uninstall|setup]
 
 import asyncio
 import logging
+from marlow_twin.config import is_twin_profile
 import os
 import shutil
 import signal
@@ -3235,7 +3236,10 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False):
     print("┌─────────────────────────────────────────────────────────┐")
     print("│           ⚕ Marlow Gateway Starting...                 │")
     print("├─────────────────────────────────────────────────────────┤")
-    print("│  Messaging platforms + cron scheduler                    │")
+    if is_twin_profile(get_marlow_home()):
+        print("│  Marlow Twin • verified private messages only            │")
+    else:
+        print("│  Messaging platforms + cron scheduler                    │")
     print("│  Press Ctrl+C to stop                                   │")
     print("└─────────────────────────────────────────────────────────┘")
     print()

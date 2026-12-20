@@ -9,6 +9,9 @@ from gateway.run import GatewayRunner
 
 
 class _PendingAdapter:
+    async def enrich_authorized_event(self, event):
+        return event
+
     def __init__(self):
         self._pending_messages = {}
 

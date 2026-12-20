@@ -55,7 +55,17 @@ marlow-agent/
 Browse with `marlow logs [--follow] [--level ...] [--session ...]`.
 
 
-## Codex-only execution
+## Digital twin profiles
+
+See [the Twin runtime decision](docs/architecture/twin-runtime.md). A profile
+with twin.json runs marlow_twin through the CLI and verified DM Gateway.
+Keep inference, context and state independent of Codex there. Changes to the
+private engine adapter need a real-engine test. Never vendor private sources
+or personal data. Preserve confirmation, identity, withdrawal and delivery
+checks. No model tool execution in this path. The Codex-only and native
+configuration rules below apply to the separate work agent.
+
+## Codex-only execution for the work agent
 
 Codex app-server is the sole inference runtime. Validate CLI compatibility
 through the runtime contract in

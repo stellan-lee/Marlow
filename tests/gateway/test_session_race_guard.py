@@ -27,6 +27,9 @@ class _FakeAdapter:
         self._active_sessions = {}
         self.interrupted_sessions = []
 
+    async def enrich_authorized_event(self, event):
+        return event
+
     async def send(self, chat_id, text, **kwargs):
         pass
 
@@ -90,7 +93,7 @@ async def test_sentinel_placed_before_agent_setup():
     # Patch _handle_message_with_agent to capture state at entry
     sentinel_was_set = False
 
-    async def mock_inner(self_inner, ev, src, qk, generation):
+    async def mock_inner(self_inner, ev, src, qk, generation, stateless_thread=False):
         nonlocal sentinel_was_set
         sentinel_was_set = runner._running_agents.get(qk) is _AGENT_PENDING_SENTINEL
         return "ok"
@@ -114,7 +117,7 @@ async def test_sentinel_cleaned_up_after_handler_returns():
     event = _make_event()
     session_key = build_session_key(event.source)
 
-    async def mock_inner(self_inner, ev, src, qk, generation):
+    async def mock_inner(self_inner, ev, src, qk, generation, stateless_thread=False):
         return "ok"
 
     with patch.object(GatewayRunner, "_handle_message_with_agent", mock_inner):
@@ -136,7 +139,7 @@ async def test_sentinel_cleaned_up_on_exception():
     event = _make_event()
     session_key = build_session_key(event.source)
 
-    async def mock_inner(self_inner, ev, src, qk, generation):
+    async def mock_inner(self_inner, ev, src, qk, generation, stateless_thread=False):
         raise RuntimeError("boom")
 
     with patch.object(GatewayRunner, "_handle_message_with_agent", mock_inner):
@@ -163,7 +166,7 @@ async def test_second_message_during_sentinel_queued_not_duplicate():
 
     barrier = asyncio.Event()
 
-    async def slow_inner(self_inner, ev, src, qk, generation):
+    async def slow_inner(self_inner, ev, src, qk, generation, stateless_thread=False):
         # Simulate slow setup — wait until test tells us to proceed
         await barrier.wait()
         return "ok"
@@ -415,7 +418,7 @@ async def test_stop_during_sentinel_force_cleans_session():
 
     barrier = asyncio.Event()
 
-    async def slow_inner(self_inner, ev, src, qk, generation):
+    async def slow_inner(self_inner, ev, src, qk, generation, stateless_thread=False):
         await barrier.wait()
         return "ok"
 

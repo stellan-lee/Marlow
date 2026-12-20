@@ -1570,6 +1570,15 @@ class FeishuAdapter(BasePlatformAdapter):
 
     async def connect(self) -> bool:
         """Connect to Feishu/Lark."""
+        modes = ((self.config.extra or {}).get("connection_mode"), os.getenv("FEISHU_CONNECTION_MODE"))
+        if any(str(mode).strip().lower() == "webhook" for mode in modes):
+            message = (
+                "Feishu webhooks are unsupported. Enable long connection in the "
+                "Feishu app and set FEISHU_CONNECTION_MODE and connection_mode to websocket."
+            )
+            self._set_fatal_error("feishu_webhook_unsupported", message, retryable=False)
+            logger.error("[Feishu] %s", message)
+            return False
         if not FEISHU_AVAILABLE:
             logger.error("[Feishu] lark-oapi not installed")
             return False

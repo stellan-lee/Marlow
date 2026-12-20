@@ -395,20 +395,75 @@ class TestAdapterSessionCancellation:
             return None
 
         adapter._message_handler = _handler
-        await adapter.handle_message(_make_event("initial"))
+        initial_task = await adapter.handle_message(_make_event("initial"))
         await asyncio.wait_for(initial_started.wait(), timeout=1)
         command_task = asyncio.create_task(adapter.handle_message(_make_event("/new")))
         await asyncio.wait_for(command_started.wait(), timeout=1)
         await adapter.handle_message(_make_event("follow-up"))
         release_initial.set()
         await asyncio.wait_for(initial_finished.wait(), timeout=1)
-        await asyncio.sleep(0)
+        # Handler exit precedes asynchronous delivery and typing cleanup.
+        # Wait for the processor itself before releasing the failed command.
+        await asyncio.wait_for(initial_task, timeout=1)
+        assert sk not in adapter._session_tasks
 
         fail_command.set()
         follow_up_task = await asyncio.wait_for(command_task, timeout=1)
         await asyncio.wait_for(follow_up_task, timeout=1)
         await asyncio.sleep(0)
         assert follow_up_processed.is_set()
+        assert sk not in adapter._pending_messages
+        assert sk not in adapter._active_sessions
+        assert sk not in adapter._session_tasks
+
+    @pytest.mark.asyncio
+    async def test_failed_command_while_original_task_finishes_cleanup(self):
+        adapter = _make_adapter()
+        sk = _session_key()
+        started, release = asyncio.Event(), asyncio.Event()
+        command, fail = asyncio.Event(), asyncio.Event()
+        cleaning, cleaned = asyncio.Event(), asyncio.Event()
+        follow_up_seen = asyncio.Event()
+        processed = []
+
+        async def stop_typing(*args, **kwargs):
+            if release.is_set():
+                cleaning.set()
+                await cleaned.wait()
+
+        async def handler(event):
+            if event.get_command() == "new":
+                command.set()
+                await fail.wait()
+                raise RuntimeError("command failed")
+            if event.text == "initial":
+                started.set()
+                await release.wait()
+            else:
+                processed.append(event.text)
+                follow_up_seen.set()
+
+        adapter.stop_typing = stop_typing
+        adapter._message_handler = handler
+        initial_task = await adapter.handle_message(_make_event("initial"))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        command_task = asyncio.create_task(adapter.handle_message(_make_event("/new")))
+        await asyncio.wait_for(command.wait(), timeout=1)
+        await adapter.handle_message(_make_event("follow-up"))
+        release.set()
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+        fail.set()
+        # The live processor regains its guard and owns the pending message.
+        assert await asyncio.wait_for(command_task, timeout=1) is None
+        assert adapter._session_tasks[sk] is initial_task
+        assert not processed
+        cleaned.set()
+        await asyncio.wait_for(initial_task, timeout=1)
+        await asyncio.wait_for(follow_up_seen.wait(), timeout=1)
+        successor = adapter._session_tasks.get(sk)
+        if successor:
+            await asyncio.wait_for(successor, timeout=1)
+        assert processed == ["follow-up"]
         assert sk not in adapter._pending_messages
         assert sk not in adapter._active_sessions
         assert sk not in adapter._session_tasks

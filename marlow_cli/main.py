@@ -214,9 +214,17 @@ _apply_profile_override()
 # Load .env from ~/.marlow/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
 from marlow_cli.config import get_marlow_home
+from marlow_twin.config import check_private_env, is_twin_profile
 from marlow_cli.env_loader import load_marlow_dotenv
 
-load_marlow_dotenv(project_env=PROJECT_ROOT / ".env")
+if is_twin_profile(get_marlow_home()):
+    try:
+        check_private_env(get_marlow_home())
+    except OSError:
+        raise SystemExit("Marlow · 请核对当前档案的 .env 所有权和 0600 权限。") from None
+    load_marlow_dotenv(project_env=None)
+else:
+    load_marlow_dotenv(project_env=PROJECT_ROOT / ".env")
 
 # Bridge security.redact_secrets from config.yaml → MARLOW_REDACT_SECRETS env
 # var BEFORE marlow_logging imports agent.redact (which snapshots the flag at
@@ -3386,10 +3394,10 @@ def cmd_profile(args):
                     getattr(args, "clone_from", None) or get_active_profile_name()
                 )
                 if clone_all:
-                    print(f"Full copy from {source_label}.")
+                    print(f"Copied profile from {source_label}. Twin state and credentials are excluded.")
                 else:
                     print(
-                        f"Cloned config, .env, SOUL.md, and skills from {source_label}."
+                        f"Cloned configuration and skills from {source_label}. Twin credentials are excluded."
                     )
 
             if no_skills:
@@ -3936,7 +3944,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         # Help-ish invocations — plugin commands not being listed in
         # top-level --help is an acceptable trade-off for skipping an
         # expensive eager import of every bundled plugin module.
-        "help",
+        "help", "twin",
     }
 )
 
@@ -4038,6 +4046,8 @@ def _command_has_dedicated_mcp_startup(args) -> bool:
 
 def _prepare_agent_startup(args) -> None:
     """Discover plugins/MCP/hooks for commands that can run an agent turn."""
+    if args.command == "gateway" and is_twin_profile(get_marlow_home()):
+        return
     _sub_attr, _sub_set = _AGENT_SUBCOMMANDS.get(args.command, (None, None))
     if not (
         args.command in _AGENT_COMMANDS
@@ -4092,6 +4102,9 @@ def main():
 
     parser, subparsers, chat_parser = build_top_level_parser()
     chat_parser.set_defaults(func=cmd_chat)
+
+    from marlow_twin.cli import register as register_twin
+    register_twin(subparsers)
 
     from marlow_cli.runtime import command as runtime_command
     runtime_parser = subparsers.add_parser('runtime', help='Codex execution status and recovery')
@@ -5765,12 +5778,12 @@ Examples:
     profile_create.add_argument(
         "--clone",
         action="store_true",
-        help="Copy config.yaml, .env, SOUL.md from active profile",
+        help="Copy configuration from the active profile (Twin secrets excluded)",
     )
     profile_create.add_argument(
         "--clone-all",
         action="store_true",
-        help="Full copy of active profile (all state)",
+        help="Copy the active profile excluding Twin data, credentials and bindings",
     )
     profile_create.add_argument(
         "--clone-from",
@@ -5854,7 +5867,7 @@ Examples:
     profile_rename.add_argument("new_name", help="New profile name")
 
     profile_export = profile_subparsers.add_parser(
-        "export", help="Export a profile to archive"
+        "export", help="Export a profile to archive, excluding Twin data and bindings"
     )
     profile_export.add_argument("profile_name", help="Profile to export")
     profile_export.add_argument(
@@ -6094,6 +6107,14 @@ Examples:
 
     if args.command == "chat" and not (args.query or args.image):
         chat_parser.error("provide a query with --query or an image with --image")
+
+    # Route before plugins, agent credentials, file expansion or Codex startup.
+    if args.command == "twin" or (
+        is_twin_profile(get_marlow_home())
+        and (args.command == "chat" or args.oneshot is not None)
+    ):
+        from marlow_twin.cli import command as twin_command
+        return twin_command(args)
 
     from marlow_cli.query import _invocation_environment
 
