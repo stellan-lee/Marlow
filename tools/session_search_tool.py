@@ -107,10 +107,11 @@ def _shape_message(m: Dict[str, Any], anchor_id: Optional[int] = None) -> Dict[s
     return {k: v for k, v in entry.items() if v is not None or k in ("content",)}
 
 
-def _list_recent_sessions(db, limit: int, current_session_id: str = None) -> str:
+def _list_recent_sessions(db, limit: int, current_session_id: str = None, source: str = None) -> str:
     """Return metadata for the most recent sessions (no LLM calls, no FTS5)."""
     try:
         sessions = db.list_sessions_rich(
+            source=source,
             limit=limit + 5,
             exclude_sources=list(_HIDDEN_SESSION_SOURCES),
             order_by_last_active=True,
@@ -281,6 +282,7 @@ def _discover(
     limit: int,
     sort: Optional[str],
     current_session_id: str = None,
+    source: str = None,
 ) -> str:
     """Discovery shape: FTS5 + anchored window + bookends per hit. Single call."""
     role_list = role_filter if role_filter else ["user", "assistant"]
@@ -289,6 +291,7 @@ def _discover(
         raw_results = db.search_messages(
             query=query,
             role_filter=role_list,
+            source_filter=[source] if source else None,
             exclude_sources=list(_HIDDEN_SESSION_SOURCES),
             limit=50,  # widen so dedup-by-lineage can find distinct sessions
             offset=0,
@@ -387,6 +390,7 @@ def session_search(
     window: int = 5,
     # Discovery shape
     sort: str = None,
+    source: str = None,
 ) -> str:
     """Single-shape tool. Mode inferred from which args are set.
 
@@ -426,7 +430,7 @@ def session_search(
 
     # Browse shape: no query → recent sessions.
     if not query or not isinstance(query, str) or not query.strip():
-        return _list_recent_sessions(db, limit, current_session_id)
+        return _list_recent_sessions(db, limit, current_session_id, source)
 
     # Parse role_filter
     role_list: Optional[List[str]] = None
@@ -447,6 +451,7 @@ def session_search(
         limit=limit,
         sort=sort_norm,
         current_session_id=current_session_id,
+        source=source,
     )
 
 
@@ -563,13 +568,18 @@ SESSION_SEARCH_SCHEMA = {
                 ),
                 "default": 5,
             },
+            "source": {
+                "type": "string",
+                "description": (
+                    "Optional source for discovery or browse, e.g. 'telegram' or 'cli'. "
+                    "Results remain limited to the authorized conversation or personal project scope."
+                ),
+            },
             "role_filter": {
                 "type": "string",
                 "description": (
-                    "Optional. Comma-separated roles to include. Discovery defaults to "
-                    "'user,assistant' (tool output is usually noise). Pass "
-                    "'user,assistant,tool' to include tool output (debugging tool "
-                    "behaviour) or 'tool' to search tool output only."
+                    "Optional comma-separated roles for discovery, default 'user,assistant'. "
+                    "Personal history excludes tool traffic."
                 ),
             },
         },
@@ -593,6 +603,7 @@ registry.register(
         around_message_id=args.get("around_message_id"),
         window=args.get("window", 5),
         sort=args.get("sort"),
+        source=args.get("source"),
         db=kw.get("db"),
         current_session_id=kw.get("current_session_id"),
     ),

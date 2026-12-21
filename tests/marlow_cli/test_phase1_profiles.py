@@ -13,7 +13,22 @@ def test_fresh_profile_does_not_advertise_retired_features(tmp_path, monkeypatch
     assert {"tts", "stt", "voice", "curator", "personalities"}.isdisjoint(config)
     assert {"skin", "personality", "tui_status_indicator"}.isdisjoint(config["display"])
     assert "honcho" not in config
-    assert config["memory"] == {"owner_gateway_routes": []}
+    assert config["memory"] == {
+        "owner_gateway_routes": [],
+        "personal_assistant": {
+            "enabled": False,
+            "include_legacy_notes": True,
+            "shared_knowledge": False,
+            "twin_enabled": False,
+            "feishu_enabled": False,
+            "okr_enabled": False,
+            "lark_profile": "",
+            "sync_hour": 8,
+            "notify_owner": False,
+            "telegram_reminder_seconds": 900,
+            "telegram_turn_timeout": 3600,
+        },
+    }
 
     import model_tools
 

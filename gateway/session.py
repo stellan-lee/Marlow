@@ -857,6 +857,7 @@ class SessionStore:
                 "session_id": session_id,
                 "source": source.platform.value,
                 "user_id": source.user_id,
+                "pending_private_dm": source.chat_type == "dm",
             }
 
         # SQLite operations outside the lock
@@ -1083,6 +1084,7 @@ class SessionStore:
                 "session_id": session_id,
                 "source": old_entry.platform.value if old_entry.platform else "unknown",
                 "user_id": old_entry.origin.user_id if old_entry.origin else None,
+                "pending_private_dm": old_entry.chat_type == "dm",
             }
 
         if self._db and db_end_session_id:

@@ -1134,6 +1134,16 @@ _GUEST_PRIVATE_SESSION_COMMANDS = frozenset({
 })
 
 
+def _owner_telegram_text(event, raw):
+    """Only direct SDK text can teach. Forwards, captions and merged bursts cannot."""
+    from marlow_twin.gateway_channels import telegram_message
+
+    msg = telegram_message(getattr(event, "raw_message", None))
+    return bool(msg and (msg.user, msg.chat, msg.message_id, msg.text) == (
+        event.source.user_id, event.source.chat_id, event.message_id, raw,
+    ))
+
+
 def _private_memory_principal(
     source, *, event, stateless_thread, guest, skip_memory, user_config=None,
 ):
@@ -1156,6 +1166,18 @@ def _private_memory_principal(
 
     memory = (user_config or {}).get("memory")
     owner_routes = memory.get("owner_gateway_routes") if isinstance(memory, dict) else None
+    if source.platform == Platform.TELEGRAM and getattr(event, "text", None):
+        from agent.personal_memory import settings
+
+        if settings(user_config or {}).get("twin_enabled") is True:
+            raw = getattr(event, "raw_message", None)
+            sender = getattr(raw, "from_user", None)
+            chat = getattr(raw, "chat", None)
+            if (not sender or getattr(sender, "is_bot", None) is not False
+                    or str(getattr(sender, "id", None)) != source.user_id
+                    or getattr(chat, "type", None) != "private"
+                    or str(getattr(chat, "id", None)) != source.chat_id):
+                return None
     return gateway_memory_principal(
         source.platform, source.user_id, chat_id=source.chat_id, owner_routes=owner_routes,
     )
@@ -1733,6 +1755,7 @@ class GatewayRunner:
 
     def __init__(self, config: Optional[GatewayConfig] = None):
         global _gateway_runner_ref
+        self._owner_twin_lock = asyncio.Lock()
         self.config = config or load_gateway_config()
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
         self._warn_if_docker_media_delivery_is_risky()
@@ -2150,6 +2173,14 @@ class GatewayRunner:
         return _guest_memory_workspace_scope(source) if role.enabled else None
 
     def _guest_command_rejection(self, source, command):
+        from agent.shared_access import enabled as common_knowledge
+
+        if (command and source.platform.value in {"telegram", "feishu", "teams"}
+                and common_knowledge(get_marlow_home())
+                and not self._is_super_admin_source(source)
+                and command not in {"help", "start", "new", "reset", "stop", "status",
+                                    "cancel", "whoami", "usage", "compact", "access"}):
+            return "这项管理操作需要管理员。你可以直接描述要做的事，需要执行时我会申请审批。"
         if command not in _GUEST_PRIVATE_SESSION_COMMANDS and command != "steer":
             return None
         if self._guest_workspace_scope(source) is None:
@@ -4193,6 +4224,8 @@ class GatewayRunner:
                 continue
 
             # Set up message + fatal error handlers
+            from gateway.voice_addons import attach as attach_voice
+            attach_voice(self, platform, adapter)
             adapter.set_message_handler(self._handle_message)
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
@@ -4933,6 +4966,8 @@ class GatewayRunner:
                         del self._failed_platforms[platform]
                         continue
 
+                    from gateway.voice_addons import attach as attach_voice
+                    attach_voice(self, platform, adapter)
                     adapter.set_message_handler(self._handle_message)
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
@@ -5881,6 +5916,48 @@ class GatewayRunner:
             and _command_from_text(event.text) == "access"
         )
 
+    async def _handle_owner_twin(self, event, *, query=None, automatic=False):
+        source = event.source
+        from agent.memory_workspace import LOCAL_OWNER
+        from gateway.owner_twin import dispatch
+
+        adapter = self.adapters.get(Platform.TELEGRAM)
+        bot = getattr(adapter, "_bot", None)
+
+        def authorized(*, require_auto=False):
+            from agent.personal_memory import settings
+            from marlow_cli.personal import _writable
+
+            config = _load_gateway_config()
+            if ((automatic or require_auto)
+                    and (settings(config).get("twin_enabled") is not True or not _writable(config))):
+                return False
+            return (
+                self.adapters.get(Platform.TELEGRAM) is adapter
+                and getattr(adapter, "_bot", None) is bot
+                and self._is_user_authorized(source)
+                and _private_memory_principal(
+                    source, event=event, stateless_thread=False,
+                    guest=self._guest_workspace_scope(source) is not None,
+                    skip_memory=False, user_config=config,
+                ) == LOCAL_OWNER
+            )
+
+        try:
+            async with self._owner_twin_lock:
+                service = getattr(adapter, "voice_service", None)
+                spoken = bool(automatic and service and service.matches(event, event.text))
+                return await dispatch(event, bot, authorized, query=query, automatic=automatic, spoken=spoken)
+        except Exception:
+            logger.warning("Owner Twin unavailable. Check profile and delivery status.")
+            if query is not None:
+                try:
+                    await query.answer("暂时无法核对，请用 /twin 记忆 查看保存结果。")
+                except Exception:
+                    # Telegram may already have acknowledged this click.
+                    pass
+                return True
+
     @__import__('agent.codex_file_scope', fromlist=['gateway_delivery_scope']).gateway_delivery_scope
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
@@ -5907,6 +5984,24 @@ class GatewayRunner:
             and event.text.strip()
         ):
             event.raw_user_message = event.text
+
+        # Private teachings and confirmations must bypass plugins, work-agent
+        # history and attachment extraction, including during an active turn.
+        if event.get_command() == "twin":
+            if (is_internal or source.platform != Platform.TELEGRAM or source.thread_id
+                    or event.raw_user_message != event.text or not event.message_id):
+                return None
+            await self._handle_owner_twin(event)
+            return None
+
+        if (not is_internal and source.platform == Platform.TELEGRAM
+                and source.chat_type == "dm" and not source.thread_id
+                and event.message_type == MessageType.TEXT and event.message_id
+                and event.raw_user_message == event.text and not event.is_command()):
+            from agent.personal_memory import is_twin_rule
+
+            if is_twin_rule(event.text) and await self._handle_owner_twin(event, automatic=True):
+                return None
 
         # Fire pre_gateway_dispatch plugin hook for user-originated messages.
         # Plugins receive the MessageEvent and may return a dict influencing flow:
@@ -6775,6 +6870,25 @@ class GatewayRunner:
 
         if canonical == "whoami":
             return await self._handle_whoami_command(event)
+
+        if canonical == "twin":
+            # Rewritten commands never acquire private Twin authority.
+            return None
+
+        if canonical == "personal":
+            from agent.memory_workspace import LOCAL_OWNER
+            from marlow_cli.personal import private_command
+
+            config = _load_gateway_config()
+            principal = _private_memory_principal(
+                source, event=event, stateless_thread=stateless_thread,
+                guest=self._guest_workspace_scope(source) is not None,
+                skip_memory=False, user_config=config,
+            )
+            if (principal != LOCAL_OWNER or not self._is_user_authorized(source)
+                    or not event.raw_user_message or event.raw_user_message.strip() != event.text.strip()):
+                return "仅限已绑定的本人私聊使用。"
+            return await asyncio.to_thread(private_command, config, source, event.get_command_args())
 
         if canonical == "access":
             return await self._handle_access_command(event)
@@ -7668,6 +7782,19 @@ class GatewayRunner:
             }
             await self.hooks.emit("agent:start", hook_ctx)
 
+            from agent.shared_access import enabled as common_knowledge
+            if (source.platform == Platform.TELEGRAM and not stateless_thread
+                    and not common_knowledge(get_marlow_home())):
+                from gateway.team_work import record_owner
+
+                try:
+                    acknowledgement = await asyncio.to_thread(record_owner, get_marlow_home(), event)
+                except Exception:
+                    logger.warning("Unable to update shared work record")
+                else:
+                    if acknowledgement:
+                        return acknowledgement
+
             # Run the agent
             agent_result = await self._run_agent(
                 message=message_text,
@@ -7684,6 +7811,11 @@ class GatewayRunner:
                 stateless_thread=stateless_thread,
                 skip_memory=stateless_thread,
                 )
+
+            notice = agent_result.get("recovery_notice")
+            if notice and source.platform == Platform.TELEGRAM and session_entry:
+                from gateway.recovery_card import offer
+                await offer(self, event, session_entry.session_id, notice)
 
             # Stop persistent typing indicator now that the agent is done
             try:
@@ -7710,6 +7842,21 @@ class GatewayRunner:
                 return None
 
             response = agent_result.get("final_response") or ""
+
+            if (stateless_thread and common_knowledge(get_marlow_home())
+                    and agent_result.get("completed") and not agent_result.get("error")
+                    and not event.internal and not source.is_bot and source.user_id):
+                from agent.shared_knowledge import index_thread_exchange
+
+                snapshot = event.external_conversation_snapshot
+                if _is_stateless_thread_snapshot(snapshot) and snapshot.complete_through_trigger:
+                    try:
+                        await asyncio.to_thread(
+                            index_thread_exchange, self._session_db, _canonical_teams_thread_lane(snapshot),
+                            snapshot.trigger_message_id, event.raw_user_message, response,
+                        )
+                    except Exception:
+                        logger.warning("Unable to index addressed Teams exchange")
 
             # Convert the agent's internal "(empty)" sentinel into a
             # user-friendly message.  "(empty)" means the model failed to
@@ -7756,6 +7903,10 @@ class GatewayRunner:
                 agent_result, response, history_len=len(history),
             )
             response = _sanitize_gateway_final_response(source.platform, response)
+            voice_service = getattr(self.adapters.get(source.platform), "voice_service", None)
+            if (voice_service and response and not agent_result.get("failed")
+                    and not agent_result.get("interrupted") and agent_result.get("completed", True)):
+                voice_service.record_reply(event, response, bool(agent_result.get("already_sent")))
 
             # If the agent's session_id changed during compression, update
             # session_entry so transcript writes below go to the right session.
@@ -8816,6 +8967,8 @@ class GatewayRunner:
             )
             return EphemeralReply(t("gateway.stop.stopped"))
 
+        # A native transcription can still be in flight before any agent exists.
+        self._invalidate_voice(session_key)
         return t("gateway.stop.no_active")
 
     async def _handle_platform_command(self, event: MessageEvent) -> str:
@@ -13211,9 +13364,17 @@ class GatewayRunner:
         generations[session_key] = next_generation
         return next_generation
 
+    def _invalidate_voice(self, session_key):
+        for adapter in getattr(self, "adapters", {}).values():
+            service = getattr(adapter, "voice_service", None)
+            if service is not None:
+                service.invalidate(session_key)
+
     def _invalidate_session_run_generation(self, session_key: str, *, reason: str = "") -> int:
         """Invalidate any in-flight run token for ``session_key``."""
         generation = self._begin_session_run_generation(session_key)
+        if reason == "session_reset" or reason.startswith(("new_command", "stop_command")):
+            self._invalidate_voice(session_key)
         if reason:
             logger.info(
                 "Invalidated run generation for %s → %d (%s)",
@@ -13278,6 +13439,29 @@ class GatewayRunner:
             with _lock:
                 self._agent_cache.pop(session_key, None)
 
+    def _cached_agent_for_turn(self, session_key: str, signature: str, interrupt_depth: int):
+        """Reuse a matching agent or retire the old writer before a replacement starts."""
+        lock = getattr(self, "_agent_cache_lock", None)
+        cache = getattr(self, "_agent_cache", None)
+        if lock is None or cache is None:
+            return None
+        with lock:
+            cached = cache.get(session_key)
+            if cached is None:
+                return None
+            agent, cached_signature = cached
+            if cached_signature == signature:
+                if hasattr(cache, "move_to_end"):
+                    cache.move_to_end(session_key)
+                self._init_cached_agent_for_turn(agent, interrupt_depth)
+                logger.debug("Reusing cached agent for session %s", session_key)
+                return agent
+            cache.pop(session_key)
+        # A stale app-server still owns the persisted Codex Thread. The next
+        # agent cannot resume that Thread until this worker finishes closing it.
+        self._release_evicted_agent_soft(agent)
+        return None
+
     @staticmethod
     def _init_cached_agent_for_turn(agent: Any, interrupt_depth: int) -> None:
         """Reset per-turn state on a cached agent before a new turn starts.
@@ -13300,7 +13484,7 @@ class GatewayRunner:
     def _release_evicted_agent_soft(self, agent: Any) -> None:
         """Soft cleanup for cache-evicted agents — preserves session tool state.
 
-        Called from _enforce_agent_cache_cap and _sweep_idle_cached_agents.
+        Used on replacement, capacity eviction, and idle expiry.
         Distinct from _cleanup_agent_resources (full teardown) because a
         cache-evicted session may resume at any time — its terminal
         sandbox, browser daemon, and tracked bg processes must outlive
@@ -13515,6 +13699,18 @@ class GatewayRunner:
             skip_memory=skip_memory,
             user_config=user_config,
         )
+        if memory_principal and platform_key == "telegram" and raw_user_message:
+            from agent.personal_memory import settings as personal_settings
+
+            service = getattr(self.adapters.get(source.platform), "voice_service", None)
+            if (personal_settings(user_config).get("twin_enabled") is True
+                    and not _owner_telegram_text(event, raw_user_message)
+                    and not (service and service.matches(event, raw_user_message))):
+                raw_user_message = None
+        from agent.shared_access import enabled as common_knowledge
+        shared = (platform_key in {"telegram", "feishu", "teams"}
+                  and bool(source.user_id) and not getattr(source, "is_bot", False)
+                  and common_knowledge(get_marlow_home()))
         guest_runtime = {}
         runtime_session_id = session_id
         if telegram_digital_twin.enabled:
@@ -14319,20 +14515,7 @@ class GatewayRunner:
                 )
                 _cache_lock = getattr(self, "_agent_cache_lock", None)
                 _cache = getattr(self, "_agent_cache", None)
-                if _cache_lock and _cache is not None:
-                    with _cache_lock:
-                        cached = _cache.get(session_key)
-                        if cached and cached[1] == _sig:
-                            agent = cached[0]
-                            # Refresh LRU order so the cap enforcement evicts
-                            # truly-oldest entries, not the one we just used.
-                            if hasattr(_cache, "move_to_end"):
-                                try:
-                                    _cache.move_to_end(session_key)
-                                except KeyError:
-                                    pass
-                            self._init_cached_agent_for_turn(agent, _interrupt_depth)
-                            logger.debug("Reusing cached agent for session %s", session_key)
+                agent = self._cached_agent_for_turn(session_key, _sig, _interrupt_depth)
 
             if agent is None:
                 # Config changed or first message — create fresh agent
@@ -14346,6 +14529,7 @@ class GatewayRunner:
                     disabled_toolsets=disabled_toolsets,
                     skip_memory=memory_principal is None,
                     memory_principal=memory_principal,
+                    shared_member=shared and not self._is_super_admin_source(source),
                     **guest_runtime,
                     ephemeral_system_prompt=combined_ephemeral or None,
                     prefill_messages=self._prefill_messages or None,
@@ -14522,6 +14706,11 @@ class GatewayRunner:
                 delivery is unavailable. Otherwise preserve the legacy
                 originating-chat behavior and text fallback.
                 """
+                if approval_data.get("kind") == "task_failure":
+                    from gateway.group_approval import send_task_failure
+
+                    return send_task_failure(self, _status_adapter, source, _loop_for_step,
+                                             approval_data["text"])
                 # Pause the typing indicator while the agent waits for
                 # user approval.  Critical for Slack's Assistant API where
                 # assistant_threads_setStatus disables the compose box — the
@@ -14876,6 +15065,8 @@ class GatewayRunner:
                     "conversation_history": agent_history,
                     "task_id": session_id,
                 }
+                if getattr(agent, "_personal", False) is True and memory_principal and raw_user_message:
+                    _conversation_kwargs["raw_user_message"] = raw_user_message
                 if getattr(event, "external_conversation_snapshot", None):
                     _conversation_kwargs["persist_user_message"] = event.raw_user_message or message
                 if observed_group_context:
@@ -14944,6 +15135,7 @@ class GatewayRunner:
                     "interrupted": result.get("interrupted", False),
                     "interrupt_message": result.get("interrupt_message"),
                     "error": result.get("error"),
+                    "recovery_notice": result.get("recovery_notice"),
                     "compression_exhausted": result.get("compression_exhausted", False),
                     "tools": tools_holder[0] or [],
                     "history_offset": len(agent_history),
@@ -15067,6 +15259,7 @@ class GatewayRunner:
                 "interrupted": result_holder[0].get("interrupted", False) if result_holder[0] else False,
                 "partial": result_holder[0].get("partial", False) if result_holder[0] else False,
                 "error": result_holder[0].get("error") if result_holder[0] else None,
+                "recovery_notice": result.get("recovery_notice"),
                 "interrupt_message": result_holder[0].get("interrupt_message") if result_holder[0] else None,
                 "tools": tools_holder[0] or [],
                 "history_offset": _effective_history_offset,
@@ -15180,7 +15373,12 @@ class GatewayRunner:
         # Config: agent.gateway_notify_interval in config.yaml, or
         # MARLOW_AGENT_NOTIFY_INTERVAL env var.  Default 180s (3 min).
         # 0 = disable notifications.
+        from agent.owner_timing import owner_reminder_seconds
+
+        _owner_interval = owner_reminder_seconds(user_config, memory_principal, platform_key, source)
         _NOTIFY_INTERVAL_RAW = _float_env("MARLOW_AGENT_NOTIFY_INTERVAL", 180)
+        if _owner_interval is not None and _NOTIFY_INTERVAL_RAW > 0:
+            _NOTIFY_INTERVAL_RAW = _owner_interval
         _NOTIFY_INTERVAL = _NOTIFY_INTERVAL_RAW if _NOTIFY_INTERVAL_RAW > 0 else None
         if not bool(
             resolve_display_setting(
@@ -15222,7 +15420,7 @@ class GatewayRunner:
                         True,
                     )
                 )
-                if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
+                if _owner_interval is None and _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
                     try:
                         _a = _agent_ref.get_activity_summary()
                         _parts = []
@@ -15237,7 +15435,14 @@ class GatewayRunner:
                             _status_detail = " — " + ", ".join(_parts)
                     except Exception:
                         pass
-                _heartbeat_text = f"⏳ Working — {_elapsed_mins} min{_status_detail}"
+                if _owner_interval is not None:
+                    if (not _run_still_current() or _interrupt_detected.is_set()
+                            or result_holder[0] is not None):
+                        return
+                    _elapsed = f" {_elapsed_mins} 分钟" if _elapsed_mins else "不到 1 分钟"
+                    _heartbeat_text = f"我还在处理这件事，已用时{_elapsed}。有结果我会直接发给你。"
+                else:
+                    _heartbeat_text = f"⏳ Working — {_elapsed_mins} min{_status_detail}"
                 try:
                     _notify_res = None
                     if _heartbeat_msg_id:
@@ -15281,7 +15486,11 @@ class GatewayRunner:
             _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
             _agent_warning_raw = _float_env("MARLOW_AGENT_TIMEOUT_WARNING", 900)
             _agent_warning = _agent_warning_raw if _agent_warning_raw > 0 else None
-            _warning_fired = False
+            # Avoid a second, simultaneous idle warning at the owner's
+            # reminder interval. The inactivity timeout remains in force.
+            _warning_fired = _owner_interval is not None and (
+                _NOTIFY_INTERVAL is None or _NOTIFY_INTERVAL == _agent_warning
+            )
             _executor_task = asyncio.ensure_future(
                 self._run_in_executor_with_context(run_sync)
             )
@@ -15573,6 +15782,7 @@ class GatewayRunner:
                     return result_holder[0] or {"final_response": response, "messages": history}
 
                 was_interrupted = result.get("interrupted")
+                first_delivered = False
                 if not was_interrupted:
                     # Queued message after normal completion — deliver the first
                     # response before processing the queued follow-up.
@@ -15596,17 +15806,19 @@ class GatewayRunner:
                         or (_sc and getattr(_sc, "final_content_delivered", False))
                     )
                     first_response = result.get("final_response", "")
+                    first_delivered = _already_streamed
                     if first_response and not _already_streamed:
                         try:
                             logger.info(
                                 "Queued follow-up for session %s: final stream delivery not confirmed; sending first response before continuing.",
                                 session_key or "?",
                             )
-                            await adapter.send(
+                            first_receipt = await adapter.send(
                                 source.chat_id,
                                 first_response,
                                 metadata=_status_thread_metadata,
                             )
+                            first_delivered = bool(getattr(first_receipt, "success", False))
                         except Exception as e:
                             logger.warning("Failed to send first response before queued message: %s", e)
                     elif first_response:
@@ -15642,6 +15854,21 @@ class GatewayRunner:
                 # else: interrupted — discard the interrupted response ("Operation
                 # interrupted." is just noise; the user already knows they sent a
                 # new message).
+
+                # The recursive call returns a different turn's answer. Settle
+                # this voice event now, even if interrupted or delivery failed.
+                service = getattr(adapter, "voice_service", None)
+                if service and event is not None and service.matches(event, event.text):
+                    if (first_delivered and not was_interrupted and first_response
+                            and not result.get("failed") and result.get("completed", True)):
+                        service.record_reply(event, _sanitize_gateway_final_response(
+                            source.platform, first_response), False)
+                    service.after_delivery(adapter, event, first_delivered)
+
+                if (result.get("recovery_notice") and source.platform == Platform.TELEGRAM
+                        and event is not None):
+                    from gateway.recovery_card import offer
+                    await offer(self, event, session_id, result["recovery_notice"])
 
                 updated_history = result.get("messages", history)
                 next_source = source
@@ -15944,7 +16171,7 @@ def _run_planned_stop_watcher(
         stop_event.wait(poll_interval)
 
 
-def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, interval: int = 60):
+def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, interval: int = 60, authorize=None):
     """
     Background thread that ticks the cron scheduler at a regular interval.
 
@@ -15959,6 +16186,9 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
     once per hour.
     """
     from cron.scheduler import tick as cron_tick
+    from gateway.personal_followups import DailyFollowups
+
+    personal = DailyFollowups(stop_event, adapters, loop, authorize=authorize)
     from gateway.platforms.base import cleanup_image_cache, cleanup_document_cache
     from marlow_cli.debug import _sweep_expired_pastes
 
@@ -15973,6 +16203,11 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
             cron_tick(verbose=False, adapters=adapters, loop=loop)
         except Exception as e:
             logger.debug("Cron tick error: %s", e)
+
+        try:
+            personal.tick()
+        except Exception as exc:
+            logger.warning("Personal follow-up check failed (%s)", type(exc).__name__)
 
         tick_count += 1
 
@@ -16418,7 +16653,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     cron_thread = threading.Thread(
         target=_start_cron_ticker,
         args=(cron_stop,),
-        kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop()},
+        kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
+                "authorize": lambda source: runner._is_user_authorized(source)
+                and runner._guest_workspace_scope(source) is None},
         daemon=True,
         name="cron-ticker",
     )

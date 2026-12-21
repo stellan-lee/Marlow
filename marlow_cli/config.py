@@ -594,7 +594,8 @@ def ensure_marlow_home():
 
 DEFAULT_CONFIG = {
     "runtime": {"codex": {"binary": "", "turn_timeout": 600, "max_concurrent": 4,
-                              "pass_env": [], "projects": [], "skills": []}},
+                              "pass_env": [], "projects": [], "skills": [],
+                              "unrestricted_execution": False}},
     "model": {},
     "toolsets": ["marlow-cli"],
     "agent": {
@@ -1053,6 +1054,19 @@ DEFAULT_CONFIG = {
     "memory": {
         # Exact Gateway DM routes explicitly linked to the local owner.
         "owner_gateway_routes": [],
+        "personal_assistant": {
+            "enabled": False,
+            "telegram_turn_timeout": 3600,
+            "telegram_reminder_seconds": 900,
+            "include_legacy_notes": True,
+            "shared_knowledge": False,
+            "twin_enabled": False,
+            "feishu_enabled": False,
+            "okr_enabled": False,
+            "lark_profile": "",
+            "sync_hour": 8,
+            "notify_owner": False,
+        },
     },
 
     # Guest digital twin behavior remains independent of memory storage.

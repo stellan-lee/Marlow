@@ -12,7 +12,17 @@ from types import SimpleNamespace
 from typing import Dict
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from gateway.platforms.base import ProcessingOutcome
+
+
+@pytest.fixture(autouse=True)
+def _isolate_feishu_home(monkeypatch, tmp_path):
+    # Many tests clear the entire environment, including both HOME and the
+    # suite's MARLOW_HOME. Never let health or dedup writes reach the user.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
 
 try:
     import lark_oapi
@@ -180,7 +190,7 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
         from gateway.platforms.feishu import FeishuAdapter
 
         adapter = FeishuAdapter(PlatformConfig())
-        ws_client = SimpleNamespace()
+        ws_client = SimpleNamespace(_connect=AsyncMock(), _disconnect=AsyncMock(), _conn=object())
 
         with (
             patch("gateway.platforms.feishu.FEISHU_AVAILABLE", True),
@@ -196,23 +206,21 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
         ):
             _mock_event_dispatcher_builder(mock_handler_class)
 
-            loop = asyncio.new_event_loop()
-            future = loop.create_future()
-            future.set_result(None)
+            async def run():
+                loop = asyncio.get_running_loop()
+                worker = loop.create_future()
 
-            class _Loop:
-                def run_in_executor(self, *_args, **_kwargs):
-                    return future
+                def launch(*args):
+                    loop.call_soon(adapter._websocket_changed, ws_client)
+                    return worker
 
-                def is_closed(self):
-                    return False
+                with patch.object(loop, "run_in_executor", side_effect=launch):
+                    connected = await adapter.connect()
+                    worker.set_result(None)
+                    await adapter.disconnect()
+                    return connected
 
-            try:
-                with patch("gateway.platforms.feishu.asyncio.get_running_loop", return_value=_Loop()):
-                    connected = asyncio.run(adapter.connect())
-                    asyncio.run(adapter.disconnect())
-            finally:
-                loop.close()
+            connected = asyncio.run(run())
 
         self.assertTrue(connected)
         self.assertIsNone(adapter._event_handler)
@@ -257,7 +265,7 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
         from gateway.platforms.feishu import FeishuAdapter
 
         adapter = FeishuAdapter(PlatformConfig())
-        ws_client = SimpleNamespace()
+        ws_client = SimpleNamespace(_connect=AsyncMock(), _disconnect=AsyncMock(), _conn=object())
         sleeps = []
 
         with (
@@ -274,33 +282,21 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
         ):
             _mock_event_dispatcher_builder(mock_handler_class)
 
-            loop = asyncio.new_event_loop()
-            future = loop.create_future()
-            future.set_result(None)
+            async def run():
+                loop = asyncio.get_running_loop()
+                worker = loop.create_future()
+                with patch.object(loop, "run_in_executor", side_effect=[
+                    OSError("temporary websocket failure"), worker
+                ]) as launch:
+                    loop.call_soon(adapter._websocket_changed, ws_client)
+                    self.assertTrue(await adapter.connect())
+                    self.assertEqual(launch.call_count, 2)
+                    worker.set_result(None)
+                    await adapter.disconnect()
 
-            class _Loop:
-                def __init__(self):
-                    self.calls = 0
+            asyncio.run(run())
 
-                def run_in_executor(self, *_args, **_kwargs):
-                    self.calls += 1
-                    if self.calls == 1:
-                        raise OSError("temporary websocket failure")
-                    return future
-
-                def is_closed(self):
-                    return False
-
-            fake_loop = _Loop()
-            try:
-                with patch("gateway.platforms.feishu.asyncio.get_running_loop", return_value=fake_loop):
-                    connected = asyncio.run(adapter.connect())
-            finally:
-                loop.close()
-
-        self.assertTrue(connected)
         self.assertEqual(sleeps, [1])
-        self.assertEqual(fake_loop.calls, 2)
 
     @patch.dict(os.environ, {}, clear=True)
     def test_edit_message_updates_existing_feishu_message(self):

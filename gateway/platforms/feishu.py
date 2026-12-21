@@ -366,10 +366,11 @@ class FeishuAdapterSettings:
 class FeishuGroupRule:
     """Per-group policy rule for controlling which users may interact with the bot."""
 
-    policy: str  # "open" | "allowlist" | "blacklist" | "admin_only" | "disabled"
+    policy: str  # "mention_qa" | "open" | "allowlist" | "blacklist" | "admin_only" | "disabled"
     allowlist: set[str] = field(default_factory=set)
     blacklist: set[str] = field(default_factory=set)
     require_mention: Optional[bool] = None  # None = inherit global
+    memory_since_ms: Optional[int] = None
 
 
 @dataclass
@@ -1246,16 +1247,67 @@ def _strip_edge_self_mentions(
             return remaining
 
 
+def _open_feishu_tunnel(proxy, target):
+    """Let http.client handle both HTTP/1.0 and HTTP/1.1 CONNECT responses."""
+    from http.client import HTTPConnection
+
+    connection = HTTPConnection(proxy.host, proxy.port, timeout=10)
+    try:
+        connection.set_tunnel(target.host, target.port)
+        connection.connect()
+        return connection.sock.dup()
+    finally:
+        connection.close()
+
+
+async def _connect_feishu_socket(connect, url, **kwargs):
+    # websockets 15 rejects Surge's HTTP/1.0 200 CONNECT response. Keep
+    # the system proxy route and leave WSS, SNI and TLS checks to websockets.
+    from websockets.uri import get_proxy, parse_proxy, parse_uri
+
+    target = parse_uri(url)
+    address = get_proxy(target) if target.secure else None
+    proxy = parse_proxy(address) if address else None
+    if (proxy is None or proxy.scheme != "http" or proxy.username is not None
+            or proxy.host not in {"127.0.0.1", "localhost", "::1"}):
+        return await connect(url, **kwargs)
+
+    sock = await asyncio.to_thread(_open_feishu_tunnel, proxy, target)
+    try:
+        return await connect(url, sock=sock, **kwargs)
+    except BaseException:
+        sock.close()
+        raise
+
+
+# Lark's SDK uses a module-global loop. A timed-out worker may still be
+# finishing a blocking endpoint lookup when the gateway retries startup.
+_FEISHU_WS_LOCK = threading.Lock()
+
+
 def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
+    if not _FEISHU_WS_LOCK.acquire(blocking=False):
+        logger.warning("[Feishu] Previous WebSocket worker is still stopping")
+        return
+    try:
+        _run_feishu_ws_loop(ws_client, adapter)
+    finally:
+        _FEISHU_WS_LOCK.release()
+
+
+def _run_feishu_ws_loop(ws_client: Any, adapter: Any) -> None:
     """Run the official Lark WS client in its own thread-local event loop."""
+    from functools import partial
     import lark_oapi.ws.client as ws_client_module
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
+    original_loop = ws_client_module.loop
     ws_client_module.loop = loop
     adapter._ws_thread_loop = loop
 
-    original_connect = ws_client_module.websockets.connect
+    original_websockets = ws_client_module.websockets
+    original_requests = getattr(ws_client_module, "requests", None)
     original_configure = getattr(ws_client, "_configure", None)
 
     def _apply_runtime_ws_overrides() -> None:
@@ -1267,12 +1319,20 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         except Exception:
             logger.debug("[Feishu] Failed to apply websocket runtime overrides", exc_info=True)
 
-    def _connect_with_overrides(*args: Any, **kwargs: Any) -> Any:
-        if adapter._ws_ping_interval is not None and "ping_interval" not in kwargs:
-            kwargs["ping_interval"] = adapter._ws_ping_interval
-        if adapter._ws_ping_timeout is not None and "ping_timeout" not in kwargs:
-            kwargs["ping_timeout"] = adapter._ws_ping_timeout
-        return original_connect(*args, **kwargs)
+    class _FeishuWebsockets:
+        # Replace only the Lark SDK's module reference. Other platforms
+        # must retain the original websockets.connect and its context manager.
+        def __getattr__(self, name):
+            return getattr(original_websockets, name)
+
+        async def connect(self, url, **kwargs):
+            if not ws_client._auto_reconnect:
+                raise RuntimeError("Feishu WebSocket is stopping")
+            if adapter._ws_ping_interval is not None:
+                kwargs.setdefault("ping_interval", adapter._ws_ping_interval)
+            if adapter._ws_ping_timeout is not None:
+                kwargs.setdefault("ping_timeout", adapter._ws_ping_timeout)
+            return await _connect_feishu_socket(original_websockets.connect, url, **kwargs)
 
     def _configure_with_overrides(conf: Any) -> Any:
         if original_configure is None:
@@ -1281,16 +1341,25 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         _apply_runtime_ws_overrides()
         return result
 
-    ws_client_module.websockets.connect = _connect_with_overrides
+    # Bound the SDK's synchronous endpoint POST without changing requests
+    # for other threads or the rest of the Lark HTTP client.
+    if original_requests is not None:
+        ws_client_module.requests = SimpleNamespace(post=partial(original_requests.post, timeout=(3, 5)))
+    ws_client_module.websockets = _FeishuWebsockets()
     if original_configure is not None:
         setattr(ws_client, "_configure", _configure_with_overrides)
     _apply_runtime_ws_overrides()
     try:
-        ws_client.start()
-    except Exception:
-        pass
+        if getattr(ws_client, "_auto_reconnect", True):
+            ws_client.start()
+    except Exception as exc:
+        if getattr(ws_client, "_auto_reconnect", True):
+            logger.warning("[Feishu] WebSocket worker exited (%s)", type(exc).__name__)
     finally:
-        ws_client_module.websockets.connect = original_connect
+        ws_client_module.websockets = original_websockets
+        if original_requests is not None:
+            ws_client_module.requests = original_requests
+        ws_client_module.loop = original_loop
         if original_configure is not None:
             setattr(ws_client, "_configure", original_configure)
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
@@ -1389,11 +1458,14 @@ class FeishuAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.FEISHU)
 
+        self._group_qa_slots = asyncio.Semaphore(2)
+        self._group_memories = {}
         self._settings = self._load_settings(config.extra or {})
         self._apply_settings(self._settings)
         self._client: Optional[Any] = None
         self._ws_client: Optional[Any] = None
         self._ws_future: Optional[asyncio.Future] = None
+        self._ws_ready: Optional[asyncio.Event] = None
         self._ws_thread_loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._event_handler: Optional[Any] = None
@@ -1453,6 +1525,7 @@ class FeishuAdapter(BasePlatformAdapter):
                     allowlist={str(u).strip() for u in rule_cfg.get("allowlist", []) if str(u).strip()},
                     blacklist={str(u).strip() for u in rule_cfg.get("blacklist", []) if str(u).strip()},
                     require_mention=per_chat_require_mention,
+                    memory_since_ms=rule_cfg.get("memory_since_ms"),
                 )
 
         # Bot-level admins
@@ -1604,10 +1677,25 @@ class FeishuAdapter(BasePlatformAdapter):
                 return False
 
             self._loop = asyncio.get_running_loop()
+            self._ws_ready = asyncio.Event()
             await self._connect_with_retry()
+            # The SDK retries network errors in its worker. Wait outside
+            # the launch retry loop so only one worker owns this app.
+            self._ws_future.add_done_callback(self._websocket_stopped)
+            while True:
+                await self._ws_ready.wait()
+                if self._ws_future.done():
+                    raise RuntimeError("Feishu WebSocket worker exited before startup")
+                if self._ws_client._conn is not None:
+                    break
+                self._ws_ready.clear()
+            self._ws_ready = None
             self._mark_connected()
             logger.info("[Feishu] Connected via WebSocket (%s)", self._domain_name)
             return True
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
         except Exception as exc:
             await self._release_app_lock()
             message = f"Feishu startup failed: {exc}"
@@ -1615,13 +1703,38 @@ class FeishuAdapter(BasePlatformAdapter):
             logger.error("[Feishu] Failed to connect: %s", exc, exc_info=True)
             return False
 
+    def _websocket_changed(self, client) -> None:
+        """Run SDK state transitions on the gateway event loop."""
+        if self._ws_client is not client or self._ws_future.done():
+            return
+        if self._ws_ready is not None:
+            if client._conn is not None:
+                self._ws_ready.set()
+            return
+        if client._conn is not None:
+            self._mark_connected()
+        else:
+            self._write_runtime_status_safe(
+                "retrying", platform_state="retrying", error_code="feishu_ws_disconnected",
+                error_message="Feishu WebSocket disconnected, reconnecting",
+            )
+
+    def _websocket_stopped(self, worker) -> None:
+        if self._ws_future is not worker or self._ws_client is None:
+            return
+        if self._ws_ready is not None:
+            self._ws_ready.set()
+            return
+        self._set_fatal_error("feishu_ws_stopped", "Feishu WebSocket worker stopped", retryable=True)
+        asyncio.create_task(self._notify_fatal_error())
+
     async def disconnect(self) -> None:
         """Disconnect from Feishu/Lark."""
         self._running = False
+        self._disable_websocket_auto_reconnect()
         await self._cancel_pending_tasks(self._pending_text_batch_tasks)
         await self._cancel_pending_tasks(self._pending_media_batch_tasks)
         self._reset_batch_buffers()
-        self._disable_websocket_auto_reconnect()
 
         ws_thread_loop = self._ws_thread_loop
         if ws_thread_loop is not None and not ws_thread_loop.is_closed():
@@ -1778,6 +1891,136 @@ class FeishuAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, exc, exc_info=True)
             return SendResult(success=False, error=str(exc))
+
+    def _voice_resource(self, event: MessageEvent) -> tuple[str, str] | None:
+        """Re-derive identity and resource from the received event, never its transcript."""
+        if not FEISHU_AVAILABLE:
+            return None
+        from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+
+        raw, source = event.raw_message, event.source
+        if (
+            not isinstance(raw, P2ImMessageReceiveV1) or not raw.event or not raw.header
+            or not self._app_id or raw.header.app_id != self._app_id
+            or event.internal or event.external_conversation_snapshot is not None
+            or not source or source.platform != Platform.FEISHU or source.is_bot
+            or source.chat_type != "dm" or source.thread_id
+        ):
+            return None
+        sender, message = raw.event.sender, raw.event.message
+        if (
+            not sender or sender.sender_type != "user" or not sender.sender_id
+            or not sender.sender_id.open_id
+            or (sender.sender_id.user_id or sender.sender_id.open_id) != source.user_id
+            or (sender.sender_id.union_id or None) != (source.user_id_alt or None)
+            or not message or message.message_type != "audio" or message.chat_type != "p2p"
+            or message.thread_id or message.root_id
+            or not message.chat_id or message.chat_id != source.chat_id
+            or not message.message_id or message.message_id != event.message_id
+        ):
+            return None
+        try:
+            payload = json.loads(message.content)
+        except (ValueError, TypeError):
+            return None
+        key = payload.get("file_key") if isinstance(payload, dict) else None
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", key):
+            return None
+        return sender.sender_id.open_id, key
+
+    def voice_binding(self, event: MessageEvent) -> tuple[str, str] | None:
+        resource = self._voice_resource(event)
+        return (self._app_id, resource[0]) if resource else None
+
+    async def voice_bytes(self, event: MessageEvent) -> bytes:
+        resource = self._voice_resource(event)
+        if not resource:
+            raise PermissionError("Unverified Feishu voice note")
+        metadata = json.loads(event.raw_message.event.message.content)
+        limit = 12 * 1024 * 1024
+        if (
+            not 0 <= int(metadata.get("duration") or 0) <= 300_000
+            or not 0 <= int(metadata.get("file_size") or 0) <= limit
+        ):
+            raise ValueError("Feishu voice exceeds the recording limit")
+        request = self._build_message_resource_request(
+            message_id=event.message_id, file_key=resource[1], resource_type="file",
+        )
+        # The SDK buffers successful downloads in BytesIO. Never persist a
+        # voice note in the general attachments cache or expose it to tools.
+        response = await asyncio.wait_for(
+            asyncio.to_thread(self._client.im.v1.message_resource.get, request), timeout=30,
+        )
+        if not self._response_succeeded(response) or not getattr(response, "file", None):
+            raise RuntimeError("Feishu voice download failed")
+        with response.file as stream:
+            audio = stream.read(limit + 1)
+        if not audio or len(audio) > limit:
+            raise ValueError("Invalid Feishu voice size")
+        return audio
+
+    async def _voice_send(self, event: MessageEvent, kind: str, content: dict) -> str:
+        if not self.voice_binding(event):
+            raise PermissionError("Unverified Feishu voice note")
+        # Do not re-send on an unknown delivery outcome. Card installation
+        # requires the actual platform receipt, not just a successful HTTP call.
+        response = await self._send_raw_message(
+            chat_id=event.source.chat_id, msg_type=kind, payload=json.dumps(content, ensure_ascii=False),
+            reply_to=None, metadata=None,
+        )
+        receipt = self._extract_response_field(response, "message_id")
+        if not isinstance(receipt, str) or not receipt:
+            raise RuntimeError("Feishu voice delivery unconfirmed")
+        return receipt
+
+    @staticmethod
+    def _voice_card_body(text: str) -> dict:
+        return {
+            "config": {"wide_screen_mode": True, "update_multi": True, "enable_forward": False},
+            "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": text}}],
+        }
+
+    async def voice_card(self, event: MessageEvent, body: str, install_label: str, nonce: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            raise ValueError("Invalid voice confirmation")
+        card = self._voice_card_body(body)
+        card["elements"].append({
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": label},
+                    "type": style,
+                    "value": {"marlow_voice": f"vo:{choice}:{nonce}"},
+                }
+                for label, style, choice in ((install_label, "primary", "i"), ("取消", "default", "n"))
+            ],
+        })
+        return await self._voice_send(event, "interactive", card)
+
+    async def voice_card_status(self, chat: str, receipt: str, text: str) -> None:
+        from lark_oapi.api.im.v1 import PatchMessageRequest, PatchMessageRequestBody
+
+        content = json.dumps(self._voice_card_body(text), ensure_ascii=False)
+        body = PatchMessageRequestBody.builder().content(content).build()
+        request = PatchMessageRequest.builder().message_id(receipt).request_body(body).build()
+        response = await asyncio.to_thread(self._client.im.v1.message.patch, request)
+        if not self._response_succeeded(response):
+            raise RuntimeError("Feishu voice card update failed")
+
+    async def voice_reply(self, event: MessageEvent, audio: bytes) -> None:
+        if not self.voice_binding(event):
+            raise PermissionError("Unverified Feishu voice note")
+        # The SDK's multipart encoder needs a filename on the file part.
+        body = self._build_file_upload_body(
+            file_type="opus", file_name="reply.opus", file=("reply.opus", audio, "audio/ogg"),
+        )
+        request = self._build_file_upload_request(body)
+        response = await asyncio.to_thread(self._client.im.v1.file.create, request)
+        key = self._extract_response_field(response, "file_key")
+        if not key:
+            raise RuntimeError("Feishu voice upload failed")
+        await self._voice_send(event, "audio", {"file_key": key})
 
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str,
@@ -2372,6 +2615,13 @@ class FeishuAdapter(BasePlatformAdapter):
             logger.debug("[Feishu] Dropping duplicate/missing message_id: %s", message_id)
             return
 
+        # This policy is a separate reply path, never a grant to the Agent.
+        # Intercept before quote expansion, media download or slash commands.
+        rule = self._group_rules.get(getattr(message, "chat_id", None))
+        if rule and rule.policy == "mention_qa":
+            await self._reply_group_question(sender, message)
+            return
+
         reason = self._admit(sender, message)
         if reason is not None:
             logger.debug("[Feishu] dropping inbound event: %s", reason)
@@ -2386,6 +2636,165 @@ class FeishuAdapter(BasePlatformAdapter):
             message_id=message_id,
             is_bot=_is_bot_sender(sender),
         )
+
+    async def _reply_group_question(self, sender, message) -> None:
+        if (
+            getattr(message, "chat_type", None) != "group"
+            or getattr(sender, "sender_type", None) != "user"
+            or not getattr(sender.sender_id, "open_id", None)
+            or not self._bot_open_id
+            or sender.sender_id.open_id == self._bot_open_id
+            or not any(
+                _extract_mention_ids(ref)[0] == self._bot_open_id
+                for ref in getattr(message, "mentions", None) or ()
+            )
+        ):
+            return
+
+        payload = _load_feishu_payload(getattr(message, "content", "") or "")
+        kind = getattr(message, "message_type", None)
+        question = ""
+        if kind == "text" and isinstance(payload.get("text"), str):
+            question = _normalize_feishu_text(payload["text"])
+        elif kind == "post":
+            post = _resolve_post_payload(payload)
+            parts = [post.get("title", "")]
+            for row in post.get("content", []):
+                if isinstance(row, list):
+                    parts.append("".join(
+                        item["text"] for item in row
+                        if isinstance(item, dict) and item.get("tag") in {"text", "a"}
+                        and isinstance(item.get("text"), str)
+                    ))
+            question = _normalize_feishu_text("\n".join(parts))
+            if question.startswith(("共享文档 ", "取消共享 ", "取消共享文档 ")):
+                links = [item["href"] for row in post.get("content", []) if isinstance(row, list)
+                         for item in row if isinstance(item, dict) and item.get("tag") == "a"
+                         and isinstance(item.get("href"), str)]
+                if len(links) == 1:
+                    question = question.split()[0] + " " + links[0]
+
+        since = self._group_rules[message.chat_id].memory_since_ms
+        created = None
+        if since is not None:
+            try:
+                created = int(message.create_time)
+            except (AttributeError, TypeError, ValueError):
+                return
+            if type(since) is not int or since <= 0 or created < since:
+                return
+
+        # Acknowledge before the per-group Agent queue, including slow turns.
+        event = MessageEvent(text="", message_id=message.message_id)
+        started = asyncio.create_task(self.on_processing_start(event))
+        outcome = ProcessingOutcome.FAILURE
+        try:
+            await asyncio.sleep(0)
+            outcome = await self._answer_group_question(sender, message, question, created)
+        except asyncio.CancelledError:
+            outcome = ProcessingOutcome.CANCELLED
+            raise
+        finally:
+            # A slow create may finish after the text reply. Wait for the
+            # handle before removing it, without holding the memory lock.
+            await asyncio.shield(self._finish_group_reaction(started, event, outcome))
+
+    async def _finish_group_reaction(self, started, event, outcome):
+        try:
+            await started
+            await self.on_processing_complete(event, outcome)
+        except Exception as exc:
+            logger.warning("[Feishu] Group reaction failed (%s)", type(exc).__name__)
+
+    async def _answer_group_question(self, sender, message, question, created) -> ProcessingOutcome:
+        if not question or question.startswith("/"):
+            answer = "请直接 @ 我，用文字说明你的问题或需要的操作。"
+        elif len(question) > 8000:
+            answer = "问题太长了，请分成 8000 字以内的几条消息，每条都 @ 我。"
+        elif created is not None:
+            try:
+                from gateway.feishu_group_memory import GroupMemory, GroupOperationFailure
+
+                if message.chat_id not in self._group_memories:
+                    self._group_memories[message.chat_id] = GroupMemory(
+                        get_marlow_home(), self._app_id, message.chat_id,
+                    )
+                memory = self._group_memories[message.chat_id]
+                async with memory.lock:
+                    uid = sender.sender_id.open_id
+                    try:
+                        name = await asyncio.wait_for(self._resolve_sender_name_from_api(uid), 3)
+                    except Exception:
+                        name = None
+                    loop = asyncio.get_running_loop()
+
+                    def respond():
+                        from gateway.group_approval import group_turn
+
+                        with group_turn(self, uid, message.chat_id, loop):
+                            return memory.answer(
+                                message.message_id, uid, name, question, created,
+                                getattr(message, "parent_id", None),
+                            )
+
+                    try:
+                        answer = await asyncio.to_thread(respond)
+                    except GroupOperationFailure as exc:
+                        await self._send_group_answer(message, str(exc))
+                        return ProcessingOutcome.FAILURE
+                    if not answer:
+                        return ProcessingOutcome.CANCELLED
+                    return await self._send_group_answer(message, answer)
+            except Exception as exc:
+                logger.warning("[Feishu] Group memory turn failed (%s)", type(exc).__name__)
+                await self._send_group_answer(message, "这次没能完成回复。普通问题请稍后再问，涉及变更请先核对结果，避免重复操作。")
+                return ProcessingOutcome.FAILURE
+        elif self._group_qa_slots.locked():
+            answer = "我正在回答其他问题，请稍后再 @ 我。"
+        else:
+            async with self._group_qa_slots:
+                try:
+                    from gateway.feishu_group_memory import _digest, run_dialogue
+
+                    result = await asyncio.to_thread(
+                        run_dialogue, _digest("feishu", self._app_id, message.chat_id), question,
+                    )
+                    answer = result["answer"].strip()
+                    if not answer:
+                        raise ValueError("Empty answer")
+                except Exception as exc:
+                    logger.warning("[Feishu] Group inference failed (%s)", type(exc).__name__)
+                    await self._send_group_answer(message, "这次没能回答，请稍后再 @ 我。")
+                    return ProcessingOutcome.FAILURE
+
+        return await self._send_group_answer(message, answer)
+
+    async def _send_group_answer(self, message, answer) -> ProcessingOutcome:
+        # Reply once, in place, without markup, active mentions or a fallback
+        # post to the whole chat when the original message was withdrawn.
+        text = answer.replace("<", "＜").replace("@_all", "＠_all")
+        if len(text) > 4000:
+            text = text[:3999] + "…"
+        try:
+            response = await self._send_raw_message(
+                chat_id=message.chat_id, msg_type="text",
+                payload=json.dumps({"text": text}, ensure_ascii=False),
+                reply_to=message.message_id, metadata=None,
+            )
+            if self._response_succeeded(response):
+                memory = self._group_memories.get(message.chat_id)
+                if memory and hasattr(memory, "record_delivery"):
+                    try:
+                        receipt = self._extract_response_field(response, "message_id")
+                        if receipt:
+                            await asyncio.to_thread(memory.record_delivery, message.message_id, receipt)
+                    except Exception:
+                        logger.warning("[Feishu] Unable to save group reply anchor")
+                return ProcessingOutcome.SUCCESS
+            logger.warning("[Feishu] Group reply rejected")
+        except Exception as exc:
+            logger.warning("[Feishu] Group reply failed (%s)", type(exc).__name__)
+        return ProcessingOutcome.FAILURE
 
     def _on_message_read_event(self, data: P2ImMessageMessageReadV1) -> None:
         """Ignore read-receipt events that Marlow does not act on."""
@@ -2460,6 +2869,24 @@ class FeishuAdapter(BasePlatformAdapter):
         event = getattr(data, "event", None)
         action = getattr(event, "action", None)
         action_value = getattr(action, "value", {}) or {}
+        if isinstance(action_value, dict) and "marlow_voice" in action_value:
+            # Consume even malformed or expired callbacks here. They must
+            # never fall through to the generic /card command.
+            service = getattr(self, "voice_service", None)
+            app = getattr(getattr(data, "header", None), "app_id", None)
+            actor = getattr(getattr(event, "operator", None), "open_id", None)
+            context = getattr(event, "context", None)
+            chat = getattr(context, "open_chat_id", None)
+            receipt = getattr(context, "open_message_id", None)
+            value = action_value["marlow_voice"]
+            if (
+                service and self._app_id and app == self._app_id
+                and getattr(action, "tag", None) == "button"
+                and all(isinstance(v, str) and v.strip() for v in (actor, chat, receipt, value))
+                and re.fullmatch(r"vo:[in]:[0-9a-f]{32}", value)
+            ):
+                self._submit_on_loop(loop, service.action(self, app, actor, chat, receipt, value))
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
         marlow_action = action_value.get("marlow_action") if isinstance(action_value, dict) else None
         update_prompt_action = (
             action_value.get("marlow_update_prompt_action")
@@ -2846,6 +3273,19 @@ class FeishuAdapter(BasePlatformAdapter):
     def _reactions_enabled(self) -> bool:
         return os.getenv("FEISHU_REACTIONS", "true").strip().lower() not in {"false", "0", "no"}
 
+    def _reaction_resource(self):
+        # The SDK defaults to no HTTP timeout. Keep status calls bounded
+        # without modifying the shared client's delivery/upload settings.
+        from copy import copy
+
+        resource = self._client.im.v1.message_reaction
+        if getattr(resource, "config", None) is None:
+            return resource
+        resource = copy(resource)
+        resource.config = copy(resource.config)
+        resource.config.timeout = min(resource.config.timeout or 5, 5)
+        return resource
+
     async def _add_reaction(self, message_id: str, emoji_type: str) -> Optional[str]:
         """Return the reaction_id on success, else None. The id is needed later for deletion."""
         if not self._client or not message_id or not emoji_type:
@@ -2866,7 +3306,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 .request_body(body)
                 .build()
             )
-            response = await asyncio.to_thread(self._client.im.v1.message_reaction.create, request)
+            response = await asyncio.to_thread(self._reaction_resource().create, request)
             if response and getattr(response, "success", lambda: False)():
                 data = getattr(response, "data", None)
                 return getattr(data, "reaction_id", None)
@@ -2897,7 +3337,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 .reaction_id(reaction_id)
                 .build()
             )
-            response = await asyncio.to_thread(self._client.im.v1.message_reaction.delete, request)
+            response = await asyncio.to_thread(self._reaction_resource().delete, request)
             if response and getattr(response, "success", lambda: False)():
                 return True
             logger.debug(
@@ -3868,10 +4308,12 @@ class FeishuAdapter(BasePlatformAdapter):
         sender_user_id = getattr(sender_id, "user_id", None)
         sender_ids = {sender_open_id, sender_user_id} - {None}
 
+        rule = self._group_rules.get(chat_id) if chat_id else None
+        if rule and rule.policy == "mention_qa":
+            return False
         if sender_ids and self._admins and (sender_ids & self._admins):
             return True
 
-        rule = self._group_rules.get(chat_id) if chat_id else None
         if rule:
             policy = rule.policy
             allowlist = rule.allowlist
@@ -4293,10 +4735,25 @@ class FeishuAdapter(BasePlatformAdapter):
         self._ws_client = FeishuWSClient(
             app_id=self._app_id,
             app_secret=self._app_secret,
-            log_level=lark.LogLevel.INFO,
+            # SDK INFO logs include the signed connection URL.
+            log_level=lark.LogLevel.WARNING,
             event_handler=self._event_handler,
             domain=domain,
         )
+        client = self._ws_client
+        original_connect, original_disconnect = client._connect, client._disconnect
+
+        async def connected():
+            await original_connect()
+            loop.call_soon_threadsafe(self._websocket_changed, client)
+
+        async def disconnected():
+            try:
+                await original_disconnect()
+            finally:
+                loop.call_soon_threadsafe(self._websocket_changed, client)
+
+        client._connect, client._disconnect = connected, disconnected
         self._ws_future = loop.run_in_executor(
             None,
             _run_official_feishu_ws_client,

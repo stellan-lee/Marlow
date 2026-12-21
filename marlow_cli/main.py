@@ -5031,6 +5031,9 @@ Examples:
     # =========================================================================
     # plugins command
     # =========================================================================
+    from marlow_cli.voice import register as register_voice
+    register_voice(subparsers)
+
     plugins_parser = subparsers.add_parser(
         "plugins",
         help="Manage plugins — install, update, remove, list",
@@ -5153,7 +5156,7 @@ Examples:
     # =========================================================================
     memory_parser = subparsers.add_parser(
         "memory",
-        help="Migrate legacy memory into agent-managed Markdown files",
+        help="Manage personal memory, Feishu follow-ups and legacy migration",
     )
     memory_sub = memory_parser.add_subparsers(dest="memory_command", required=True)
     migrate_parser = memory_sub.add_parser(
@@ -5169,6 +5172,9 @@ Examples:
             raise SystemExit(1)
 
     migrate_parser.set_defaults(func=cmd_memory_migrate)
+    from marlow_cli.personal import register as register_personal_commands
+
+    register_personal_commands(memory_sub)
 
     # =========================================================================
     # tools command

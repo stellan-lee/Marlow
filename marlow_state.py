@@ -283,6 +283,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id)
 );
 
+CREATE TABLE IF NOT EXISTS personal_history_sessions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    owner_scope TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_personal_history_owner ON personal_history_sessions(owner_scope);
+
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -990,10 +996,12 @@ class SessionDB:
         user_id: str = None,
         parent_session_id: str = None,
         cwd: str = None,
+        pending_private_dm: bool = False,
+        history_scope: Optional[str] = None,
     ) -> None:
         """Shared INSERT OR IGNORE for session rows."""
         def _do(conn):
-            conn.execute(
+            created = conn.execute(
                 """INSERT OR IGNORE INTO sessions (id, source, user_id, model, model_config,
                    system_prompt, parent_session_id, cwd, started_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -1008,7 +1016,30 @@ class SessionDB:
                     cwd,
                     time.time(),
                 ),
-            )
+            ).rowcount
+            # Gateway pre-creates private sessions. A NULL scope marks a fresh
+            # DM awaiting its first authenticated turn, never a read grant.
+            if created and (pending_private_dm or history_scope):
+                conn.execute(
+                    "INSERT INTO personal_history_sessions(session_id, owner_scope) VALUES (?, ?)",
+                    (session_id, history_scope),
+                )
+            elif not created and history_scope is not None:
+                if history_scope:
+                    conn.execute(
+                        """UPDATE personal_history_sessions SET owner_scope=?
+                           WHERE session_id=? AND owner_scope IS NULL
+                             AND EXISTS (SELECT 1 FROM sessions WHERE id=? AND source=?
+                                 AND user_id IS ? AND parent_session_id IS NULL AND ended_at IS NULL)
+                             AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?)""",
+                        (history_scope, session_id, session_id, source, user_id, session_id),
+                    )
+                # If the session continues after opt-out, never expose the
+                # mixed transcript through a later opt-in.
+                conn.execute(
+                    "DELETE FROM personal_history_sessions WHERE session_id=? AND owner_scope IS NOT ?",
+                    (session_id, history_scope),
+                )
         self._execute_write(_do)
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
@@ -3201,9 +3232,8 @@ class SessionDB:
           - ``"newest"``: order by message timestamp DESC, then by rank.
           - ``"oldest"``: order by message timestamp ASC, then by rank.
 
-        The short-CJK LIKE fallback already orders by timestamp DESC and
-        ignores ``sort``. The trigram CJK path honours ``sort`` like the main
-        FTS5 path.
+        The short-CJK LIKE fallback defaults to newest first. Explicit
+        temporal ordering also applies to short and mixed-language queries.
 
         Rewound (``active=0``, ``compacted=0``) rows are excluded by default —
         the user took those back. Compaction-archived rows (``active=0``,
@@ -3372,19 +3402,31 @@ class SessionDB:
                 # For multi-token OR queries (e.g. "广西 OR 桂林 OR 漓江"),
                 # build one LIKE condition per non-operator token so each term
                 # is matched independently (#20494).
-                non_op_tokens = [
-                    t for t in raw_query.split()
-                    if t.upper() not in {"AND", "OR", "NOT"}
-                ] or [raw_query]
+                # Match the tool contract: adjacent terms are AND, not OR.
+                # Only fixed operators are interpolated; all terms are bound.
                 token_clauses = []
                 like_params: list = []
-                for tok in non_op_tokens:
+                non_op_tokens = []
+                joiner = "AND"
+                for tok in re.findall(r'"[^"]+"|\S+', query):
+                    if tok.upper() in {"AND", "OR", "NOT"}:
+                        joiner = "AND NOT" if tok.upper() == "NOT" else tok.upper()
+                        continue
+                    if token_clauses:
+                        token_clauses.append(joiner)
+                    joiner = "AND"
+                    tok = tok.strip('"')
+                    non_op_tokens.append(tok)
                     esc = tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                     token_clauses.append(
-                        "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' OR m.tool_calls LIKE ? ESCAPE '\\')"
+                        "(m.content LIKE ? ESCAPE '\\' OR COALESCE(m.tool_name, '') LIKE ? ESCAPE '\\' "
+                        "OR COALESCE(m.tool_calls, '') LIKE ? ESCAPE '\\')"
                     )
                     like_params += [f"%{esc}%", f"%{esc}%", f"%{esc}%"]
-                like_where = [f"({' OR '.join(token_clauses)})"]
+                like_where = [f"({' '.join(token_clauses)})"]
+                if not include_inactive:
+                    like_where.append("(m.active = 1 OR m.compacted = 1)")
+                like_order = "ASC" if sort_norm == "oldest" else "DESC"
                 if source_filter is not None:
                     like_where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
                     like_params.extend(source_filter)
@@ -3404,7 +3446,7 @@ class SessionDB:
                     FROM messages m
                     JOIN sessions s ON s.id = m.session_id
                     WHERE {' AND '.join(like_where)}
-                    ORDER BY m.timestamp DESC
+                    ORDER BY m.timestamp {like_order}, m.id {like_order}
                     LIMIT ? OFFSET ?
                 """
                 like_params.extend([limit, offset])

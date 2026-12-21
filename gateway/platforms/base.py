@@ -3913,6 +3913,19 @@ class BasePlatformAdapter(ABC):
         if not self._message_handler:
             return
 
+        service = getattr(self, "voice_service", None)
+        if (service is not None and event.is_voice_only() and event.source
+                and event.source.chat_type == "dm" and not event.internal):
+            async def handle_voice():
+                if not await service.receive(self, event):
+                    await self._dispatch_inbound(event)
+            task = asyncio.create_task(handle_voice())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return task
+        return await self._dispatch_inbound(event)
+
+    async def _dispatch_inbound(self, event: MessageEvent) -> Optional[asyncio.Task]:
         coerce_plaintext_gateway_command(event)
 
         # Rewrite ``event.source.thread_id`` via the installed recovery hook
@@ -4411,6 +4424,11 @@ class BasePlatformAdapter(ABC):
                         "for %s (empty after extract, recovery yielded nothing).",
                         self.name, len(_response_pre_extract), event.source.chat_id,
                     )
+
+            # Speech follows the text receipt, including a streamed final answer.
+            service = getattr(self, "voice_service", None)
+            if service is not None:
+                service.after_delivery(self, event, delivery_succeeded)
 
             # Determine overall success for the processing hook
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)

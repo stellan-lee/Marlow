@@ -15,7 +15,7 @@ import os
 import tempfile
 import html as _html
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Any
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,7 @@ from gateway.platforms.telegram_network import (
 )
 from utils import atomic_replace
 
+_VOICE_MAX_BYTES = 12 * 1024 * 1024
 _TELEGRAM_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _TELEGRAM_IMAGE_MIME_TO_EXT = {
     "image/png": ".png",
@@ -141,6 +142,24 @@ def _format_terminal_action_intent_html(
         ),
         "",
     )
+
+    if parameters.get("task") and parameters.get("rollback"):
+        steps = [command, *parameters.get("next_commands", [])]
+        details = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+        sections = [
+            f"🔐 <b>{_html.escape(operation)}</b>",
+            f"<b>申请人</b>  {_html.escape(origin or '未知')}",
+            f"<b>用途</b>  {_html.escape(reason)}",
+            f"<b>目标</b>  {_html.escape(target)}",
+            f"<b>失败处理</b>  {_html.escape(impact)}",
+            "只授权本次任务，目标变更需重新审批。"
+            + ("后续步骤按顺序各执行一次，15 分钟内有效。" if len(steps) > 1 else ""),
+            "<b>执行详情</b>\n<blockquote expandable>" + _html.escape(details) + "</blockquote>",
+        ]
+        rendered = "\n\n".join(sections)
+        if len(rendered) > 4000:
+            raise ValueError("Task exceeds Telegram's review limit")
+        return rendered
 
     sections = [
         f"⚠️ <b>{_html.escape(title)}</b>",
@@ -2875,9 +2894,11 @@ class TelegramAdapter(BasePlatformAdapter):
             approval_id = next(self._approval_counter)
 
             if binary:
+                params = action_intent.get("parameters") if isinstance(action_intent, dict) else None
+                task = isinstance(params, dict) and params.get("task") and params.get("rollback")
                 keyboard = InlineKeyboardMarkup([[
-                    InlineKeyboardButton("✅ Approve", callback_data=f"ea:once:{approval_id}"),
-                    InlineKeyboardButton("❌ Decline", callback_data=f"ea:deny:{approval_id}"),
+                    InlineKeyboardButton("✅ 允许本次任务" if task else "✅ Approve", callback_data=f"ea:once:{approval_id}"),
+                    InlineKeyboardButton("❌ 拒绝" if task else "❌ Decline", callback_data=f"ea:deny:{approval_id}"),
                 ]])
             else:
                 keyboard = InlineKeyboardMarkup([
@@ -3403,6 +3424,125 @@ class TelegramAdapter(BasePlatformAdapter):
             # Catch-all (e.g. page counter button "mx:noop")
             await query.answer()
 
+    def voice_binding(self, event: MessageEvent) -> tuple[str, str] | None:
+        """Check the original private SDK voice, including after transcription."""
+        from marlow_twin.gateway_channels import telegram_message
+
+        raw = event.raw_message
+        source = event.source
+        if (
+            not self._bot or not isinstance(raw, Message) or not raw.voice
+            or not raw.voice.file_id or not raw.voice.file_unique_id
+            or not source or source.platform != Platform.TELEGRAM
+            or source.chat_type != "dm" or source.thread_id or source.is_bot
+            or event.internal or event.external_conversation_snapshot is not None
+        ):
+            return None
+        try:
+            if raw.get_bot() is not self._bot:
+                return None
+            msg = telegram_message(raw)
+            if not msg or (msg.user, msg.chat, msg.message_id) != (
+                source.user_id, source.chat_id, event.message_id,
+            ):
+                return None
+            return str(self._bot.id), msg.user
+        except (RuntimeError, AttributeError, ValueError):
+            return None
+
+    async def voice_bytes(self, event: MessageEvent) -> bytes:
+        if not self.voice_binding(event):
+            raise PermissionError("Invalid Telegram voice origin")
+        voice = event.raw_message.voice
+        seconds = voice.duration
+        if isinstance(seconds, timedelta):
+            seconds = seconds.total_seconds()
+        if not 0 <= seconds <= 300 or (voice.file_size or 0) > _VOICE_MAX_BYTES:
+            raise ValueError("Voice note exceeds the recording limit")
+        async with asyncio.timeout(40):
+            file = await self._bot.get_file(file_id=voice.file_id)
+            size = file.file_size if file.file_size is not None else voice.file_size
+            if (file.file_unique_id != voice.file_unique_id
+                    or not size or not 0 < size <= _VOICE_MAX_BYTES):
+                raise ValueError("Invalid Telegram voice file")
+            audio = await file.download_as_bytearray()
+            if not 0 < len(audio) <= _VOICE_MAX_BYTES:
+                raise ValueError("Invalid Telegram voice size")
+            return bytes(audio)
+
+    async def voice_card(
+        self, event: MessageEvent, body: str, install_label: str, nonce: str,
+    ) -> str:
+        if not self.voice_binding(event) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            raise PermissionError("Invalid Telegram voice request")
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton(install_label, callback_data=f"vo:i:{nonce}"),
+            InlineKeyboardButton("取消", callback_data=f"vo:n:{nonce}"),
+        ]])
+        sent = await self._bot.send_message(
+            chat_id=int(event.source.chat_id), reply_to_message_id=int(event.message_id),
+            text=body, parse_mode=None, reply_markup=markup,
+        )
+        if (not sent or sent.chat.type != "private"
+                or str(sent.chat.id) != event.source.chat_id or not sent.message_id):
+            raise ValueError("Invalid Telegram voice card receipt")
+        return str(sent.message_id)
+
+    async def voice_card_status(self, chat: str, receipt: str, text: str) -> None:
+        await self._bot.edit_message_text(
+            chat_id=int(chat), message_id=int(receipt), text=text,
+            reply_markup=None, parse_mode=None,
+        )
+
+    async def voice_reply(self, event: MessageEvent, audio: bytes) -> None:
+        if not self.voice_binding(event):
+            raise PermissionError("Invalid Telegram voice origin")
+        await self._bot.send_voice(
+            chat_id=int(event.source.chat_id), reply_to_message_id=int(event.message_id),
+            voice=audio, filename="reply.ogg",
+        )
+
+    async def _voice_callback(self, query) -> None:
+        """Only authenticated bot cards can resume a private pending note."""
+        try:
+            service = getattr(self, "voice_service", None)
+            bot, msg, actor = self._bot, query.message, query.from_user
+            if not (
+                bot and service and isinstance(msg, Message)
+                and re.fullmatch(r"vo:[in]:[0-9a-f]{32}", query.data)
+                and query.get_bot() is bot and msg.get_bot() is bot
+                and msg.from_user and msg.from_user.is_bot and msg.from_user.id == bot.id
+                and actor and actor.is_bot is False and actor.id == msg.chat.id
+                and msg.chat.type == "private" and msg.message_id
+                and not any(getattr(msg, attr, None) for attr in (
+                    "forward_origin", "sender_chat", "via_bot", "is_automatic_forward",
+                    "business_connection_id", "sender_business_bot", "direct_messages_topic",
+                    "is_topic_message", "message_thread_id", "edit_date",
+                ))
+            ):
+                await query.answer("此语音卡片已失效。")
+                return
+            await query.answer()
+        except Exception:
+            logger.warning("Unable to acknowledge Telegram voice card")
+            return
+
+        async def dispatch():
+            if self._bot is not bot or getattr(self, "voice_service", None) is not service:
+                return
+            try:
+                await service.action(
+                    self, str(bot.id), str(actor.id), str(msg.chat.id),
+                    str(msg.message_id), query.data,
+                )
+            except Exception:
+                logger.warning("Private Telegram voice action failed")
+
+        # Installing a model or transcribing may take longer than the update loop.
+        task = asyncio.create_task(dispatch())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     async def _handle_callback_query(
         self, update: "Update", context: "ContextTypes.DEFAULT_TYPE"
     ) -> None:
@@ -3441,6 +3581,38 @@ class TelegramAdapter(BasePlatformAdapter):
         query_chat_type = getattr(query_chat, "type", None)
         query_thread_id = getattr(query_message, "message_thread_id", None)
         query_user_name = getattr(query.from_user, "first_name", None)
+
+        if isinstance(data, str) and data.startswith("rv:"):
+            from gateway.recovery_card import callback
+            await callback(self, query)
+            return
+
+        if isinstance(data, str) and data.startswith("vo:"):
+            await self._voice_callback(query)
+            return
+
+        if isinstance(data, str) and data.startswith("tw:"):
+            # Use the clicking account, never the bot that authored the card.
+            from gateway.session import SessionSource
+
+            runner = getattr(self._message_handler, "__self__", None)
+            try:
+                if (runner and query_chat_type == "private" and not query_thread_id
+                        and query.from_user and not query.from_user.is_bot
+                        and query.get_bot() is self._bot):
+                    source = SessionSource(
+                        platform=Platform.TELEGRAM, chat_type="dm",
+                        chat_id=str(query_chat_id), user_id=str(query.from_user.id),
+                    )
+                    event = MessageEvent(text="", source=source,
+                                         message_id=str(query_message.message_id))
+                    if await runner._handle_owner_twin(event, query=query):
+                        return
+                await query.answer("这张卡片已处理或失效，请使用最新预览。")
+            except Exception:
+                # Never put callback data, API errors or preview text in logs.
+                logger.warning("Unable to acknowledge private Twin card")
+            return
 
         # --- Model picker callbacks ---
         if data.startswith(("mp:", "mm:", "mb", "mx", "mg:")):
@@ -5393,7 +5565,8 @@ class TelegramAdapter(BasePlatformAdapter):
         await self._ensure_forum_commands(update.message)
 
         event = self._build_message_event(msg, MessageType.TEXT, update_id=update.update_id)
-        event.text = self._clean_bot_trigger_text(event.text)
+        if event.get_command() != "twin":
+            event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
         self._enqueue_text_event(event)
 
@@ -5407,7 +5580,8 @@ class TelegramAdapter(BasePlatformAdapter):
         await self._ensure_forum_commands(msg)
 
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
-        event.text = self._clean_bot_trigger_text(event.text)
+        if event.get_command() != "twin":
+            event.text = self._clean_bot_trigger_text(event.text)
         event = self._apply_telegram_group_observe_attribution(event)
         await self.handle_message(event)
 
