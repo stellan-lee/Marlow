@@ -117,6 +117,12 @@ def execute(name, path, args):
                     if remaining <= 0:
                         break
         return "".join(rows)
+    if name == "verify_write":
+        # Only compare. Never return the contents of the existing file.
+        if path.is_symlink():
+            return False
+        current, _, _ = read_text(path)
+        return current == args["content"].replace("\r\n", "\n")
     if name == "write_file":
         atomic_write(path, args["content"])
         return "File written"

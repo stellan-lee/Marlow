@@ -75,12 +75,12 @@ class RuntimeState:
             finally:
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
-    def claim_scope(self, *, memory_access=None) -> bool:
+    def claim_scope(self, *, memory_access=None, new_chat=False) -> bool:
         session = json.loads(self.scope).get("session")
         if not session:
             return False
         with self.connect() as db:
-            if json.loads(self.scope).get("ephemeral_turn"):
+            if not new_chat and json.loads(self.scope).get("ephemeral_turn"):
                 pending = db.execute(
                     "SELECT scope FROM threads WHERE status IN ('running','needs_verification')"
                 ).fetchall()
@@ -143,6 +143,41 @@ class RuntimeState:
                     (self.scope,),
                 )
             return bool(newly_bound)
+
+    def detach_interrupted(self):
+        """Under the conversation lease, retire an interrupted chat without replay."""
+        with self.connect() as db:
+            now = time.time()
+            detached = db.execute(
+                "UPDATE threads SET thread_id=NULL, turn_id=NULL, status='deferred', updated=? "
+                "WHERE scope=? AND status IN ('running','needs_verification')",
+                (now, self.scope),
+            ).rowcount
+            if not detached:
+                raise RuntimeError("Conversation changed during recovery")
+            # No other turn can own this lease. Preserve old turn IDs and
+            # uncertainty in the audit instead of declaring a write successful.
+            db.execute(
+                "UPDATE runs SET ended=?, status='needs_verification', error_type='abandoned' "
+                "WHERE scope=? AND status='running'",
+                (now, self.scope),
+            )
+
+    def refresh_personal_context(self, revision: str) -> bool:
+        """Under the conversation lease, retire stale model context before reuse."""
+        with self.connect() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS personal_context "
+                       "(scope TEXT PRIMARY KEY, revision TEXT NOT NULL)")
+            previous = db.execute(
+                "SELECT revision FROM personal_context WHERE scope=?", (self.scope,)
+            ).fetchone()
+            if previous == (revision,):
+                return False
+            db.execute("INSERT OR REPLACE INTO personal_context VALUES(?, ?)",
+                       (self.scope, revision))
+            db.execute("UPDATE threads SET thread_id=NULL, turn_id=NULL WHERE scope=? "
+                       "AND status NOT IN ('running','needs_verification')", (self.scope,))
+            return previous is not None
 
     def mapping(self):
         with self.connect() as db:
@@ -223,6 +258,12 @@ class RuntimeState:
             ):
                 raise ValueError(
                     "Verification does not match the current pending operation"
+                )
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operation_checks'").fetchone():
+                db.execute(
+                    "UPDATE operation_checks SET phase='verified',updated=? WHERE phase='pending' "
+                    "AND run_id=(SELECT MAX(id) FROM runs WHERE scope=?)",
+                    (time.time(), self.scope),
                 )
             db.execute(
                 "UPDATE threads SET status=?,updated=? WHERE scope=?",

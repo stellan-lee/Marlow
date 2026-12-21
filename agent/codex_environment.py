@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tomllib
 from dataclasses import dataclass
 from typing import Mapping
@@ -60,6 +61,25 @@ class CodexConfigurationError(ValueError):
 
 class CodexAuthenticationError(PermissionError):
     pass
+
+
+def host_tool_env() -> dict[str, str]:
+    """Restore host CLI discovery without importing login hooks or credentials."""
+    home = Path.home()
+    paths = os.get_exec_path()
+    if sys.platform == "darwin":
+        paths.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+                      "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    # Empty and relative entries search the conversation's writable cwd.
+    paths = dict.fromkeys(p for p in paths if os.path.isabs(p))
+    return {
+        "HOME": str(home),
+        "PATH": os.pathsep.join(paths) or os.defpath,
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    }
 
 
 def resolve_codex_binary(settings: Mapping | None = None) -> str:
@@ -140,6 +160,8 @@ class CodexEnvironment:
     execution_network: bool = False
     memory: Path | None = None
     memory_writable: bool = True
+    unrestricted_execution: bool = False
+    member_tools: bool = False
 
     @property
     def file_grants(self) -> tuple[tuple[str, bool], ...]:
@@ -158,6 +180,7 @@ class CodexEnvironment:
         workspace_scope: str | None = None,
         memory_principal: str | None = None,
         memory_writable: bool = True,
+        member_tools: bool = False,
     ) -> "CodexEnvironment":
         parent = os.environ if parent is None else parent
         settings = settings or {}
@@ -357,6 +380,8 @@ class CodexEnvironment:
             settings.get("execution_network") is True,
             memory,
             memory_writable,
+            unrestricted_execution=settings.get("unrestricted_execution") is True,
+            member_tools=member_tools,
         )
 
     def overrides(self) -> dict:
@@ -379,6 +404,18 @@ class CodexEnvironment:
             str(self.profile): "deny",
             str(self.home): "read",
         }
+        # Keep the inference process, login and profile checks on Marlow's
+        # managed directories. Only tool subprocesses use the account's HOME.
+        if self.unrestricted_execution or self.member_tools:
+            shell_env.update(host_tool_env())
+        if self.member_tools and sys.platform == "darwin":
+            # Read installed binaries and libraries, never the entire prefix
+            # (etc, var) or the owner's home directory.
+            for prefix in ("/opt/homebrew", "/usr/local"):
+                for directory in ("Cellar", "bin", "sbin", "lib", "opt"):
+                    path = Path(prefix) / directory
+                    if path.is_dir() and not path.is_symlink():
+                        filesystem[str(path)] = "read"
         filesystem.update({
             path: "write" if writable else "read" for path, writable in self.file_grants
         })
@@ -409,8 +446,6 @@ class CodexEnvironment:
                     allowed_write_root
                 ):
                     filesystem[str(root)] = "read"
-
-        import sys
 
         filesystem[str(Path(sys.prefix).resolve())] = "read"
         filesystem[str(Path(sys.base_prefix).resolve())] = "read"

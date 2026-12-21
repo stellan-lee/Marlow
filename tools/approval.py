@@ -787,6 +787,16 @@ def register_gateway_notify(session_key: str, cb) -> None:
         _gateway_notify_cbs[session_key] = cb
 
 
+def task_failure_notifier():
+    """Capture status-only delivery while the approved task's origin is live."""
+    key = get_current_session_key(default="")
+    with _lock:
+        notify = _gateway_notify_cbs.get(key)
+    if not key or notify is None:
+        raise RuntimeError("No active administrator route")
+    return lambda text: notify({"kind": "task_failure", "text": text})
+
+
 def unregister_gateway_notify(session_key: str) -> None:
     """Unregister the per-session gateway approval callback.
 

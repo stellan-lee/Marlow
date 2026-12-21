@@ -270,9 +270,16 @@ class CodexAppServerSession:
         max_tool_calls=90,
         reasoning=None,
         output_schema=None,
+        private_inference=False,
+        require_subscription=False,
     ) -> None:
         from agent.codex_environment import CodexEnvironment
 
+        if private_inference and (bridge or thread_id or not output_schema):
+            raise ValueError("Private inference requires a fresh, unbridged structured turn")
+        self._private_inference = private_inference
+        self._require_subscription = private_inference or require_subscription
+        self._subscription_user = None
         self.environment = environment or CodexEnvironment.build()
         self._cwd = str(self.environment.workspace)
         self._resume_thread_id = thread_id
@@ -283,7 +290,7 @@ class CodexAppServerSession:
         self.effective_provider = None
         self.provider_base_url = None
         self._on_turn = on_turn
-        self._max_tool_calls = max_tool_calls
+        self._max_tool_calls = 0 if private_inference else max_tool_calls
         self.reasoning = reasoning or {}
         self.output_schema = output_schema
         self._codex_bin = codex_bin
@@ -338,6 +345,20 @@ class CodexAppServerSession:
             from agent.codex_environment import CodexAuthenticationError
 
             raise CodexAuthenticationError(self.environment.login_hint())
+        # Personal information must not silently switch to a different
+        # provider or billing route, even with an existing resumable thread.
+        if self._require_subscription and (
+            (auth.get("account") or {}).get("type") != "chatgpt"
+            or self.effective_provider not in (None, "openai")
+            or self.provider_base_url
+            or providers.get("openai")
+            or config.get("chatgpt_base_url") not in (
+                None, "https://chatgpt.com/backend-api/", "https://chatgpt.com/backend-api",
+            )
+        ):
+            raise PermissionError("Personal assistance requires the managed ChatGPT subscription")
+        if self._require_subscription:
+            self._subscription_user = auth.get("userId")
         params: dict[str, Any] = {
             "cwd": self._cwd,
             "approvalPolicy": "on-request",
@@ -346,6 +367,14 @@ class CodexAppServerSession:
         }
         if self._model:
             params["model"] = self._model
+        if self._private_inference:
+            if (
+                (config.get("history") or {}).get("persistence") != "none"
+                or (config.get("otel") or {}).get("log_user_prompt") is not False
+                or (config.get("analytics") or {}).get("enabled") is not False
+            ):
+                raise PermissionError("Codex did not confirm private history settings")
+            params.update(ephemeral=True, runtimeWorkspaceRoots=[], selectedCapabilityRoots=[])
         if self._resume_thread_id:
             params["threadId"] = self._resume_thread_id
             method = "thread/resume"
@@ -359,6 +388,17 @@ class CodexAppServerSession:
         # tolerance fix so future codex drops/renames don't KeyError us
         # at handshake time.
         thread_obj = result.get("thread") or {}
+        if self._require_subscription and (
+            result.get("modelProvider") not in (None, "openai")
+            or thread_obj.get("modelProvider") not in (None, "openai")
+        ):
+            raise PermissionError("Codex selected a different provider for this thread")
+        if self._private_inference and (
+            thread_obj.get("ephemeral") is not True
+            or result.get("instructionSources")
+            or result.get("runtimeWorkspaceRoots")
+        ):
+            raise PermissionError("Codex did not confirm a private ephemeral thread")
         thread_id = (
             thread_obj.get("id")
             or thread_obj.get("sessionId")
@@ -425,19 +465,23 @@ class CodexAppServerSession:
         if self._client is None or self._interrupt_event.is_set():
             raise PermissionError("No active execution context")
         process_id = "marlow-" + uuid.uuid4().hex
+        params = {
+            "command": argv,
+            "cwd": cwd,
+            "processId": process_id,
+            "timeoutMs": int(timeout * 1000),
+            "outputBytesCap": min(output_limit, 8 * 1024 * 1024),
+        }
+        if self.environment.unrestricted_execution:
+            params["sandboxPolicy"] = {"type": "dangerFullAccess"}
+        else:
+            params["permissionProfile"] = "marlow"
         with self._command_lock:
             self._command_processes.add(process_id)
         try:
             return self._client.request(
                 "command/exec",
-                {
-                    "command": argv,
-                    "cwd": cwd,
-                    "permissionProfile": "marlow",
-                    "processId": process_id,
-                    "timeoutMs": int(timeout * 1000),
-                    "outputBytesCap": min(output_limit, 8 * 1024 * 1024),
-                },
+                params,
                 timeout=timeout + 5,
             )
         except Exception:
@@ -523,6 +567,15 @@ class CodexAppServerSession:
         # up to AIAgent.run_conversation.
         result = TurnResult()
         try:
+            # The gateway may cache a chat across a logout or a change of
+            # account. Verify its live credential before each subsequent input.
+            if self._require_subscription and self._thread_id and not self._private_inference:
+                auth = self._client.request("account/read", {"refreshToken": False}, timeout=10)
+                if (
+                    (auth.get("account") or {}).get("type") != "chatgpt"
+                    or auth.get("userId") != self._subscription_user
+                ):
+                    raise PermissionError("ChatGPT session changed; start a new Marlow session")
             self.ensure_started()
         except (
             CodexAppServerError,
@@ -621,6 +674,15 @@ class CodexAppServerSession:
             event_turn = params.get("turnId") or (params.get("turn") or {}).get("id")
             if event_turn and result.turn_id and event_turn != result.turn_id:
                 return
+            if self._private_inference and method in ("item/started", "item/completed"):
+                # A new native item may not yet be known to the event projector.
+                if (params.get("item") or {}).get("type") not in {
+                    "userMessage", "reasoning", "agentMessage",
+                }:
+                    self._issue_interrupt(result.turn_id)
+                    result.interrupted = True
+                    result.error = "Unexpected item during private inference"
+                    return
             if method == "turn/started" and event_turn:
                 result.turn_id = event_turn
                 self._active_turn_id = event_turn

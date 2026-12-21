@@ -111,8 +111,10 @@ class BusinessBridge:
         # Captured on the actual caller thread on EVERY turn, including
         # callbacks and ContextVars; never from model parameters.
         with self._lock:
+            dispatch = self.agent._dispatch_business_tool
+            recovery = getattr(self.agent, "_recovery", None)
             self._dispatch = propagate_context_to_thread(
-                self.agent._dispatch_business_tool
+                (lambda name, args: recovery.call(name, args, dispatch)) if recovery else dispatch
             )
             self._results.clear()
 
@@ -199,8 +201,17 @@ class BusinessBridge:
                     outcome = json.loads(outcome)
                 except ValueError:
                     outcome = None
+            # Only the local preflight can report that no navigation started.
+            # A browser error alone may describe a redirect after a request.
+            navigation_dns_failure = name == "browser_navigate" and outcome == {
+                "success": False,
+                "error": "Navigation failed: net::ERR_NAME_NOT_RESOLVED",
+                "navigation_started": False,
+            }
             if (
                 name not in {"write_file", "patch"}
+                and not navigation_dns_failure
+                and not getattr(self.agent, "_recovery", None)
                 and self.agent._tool_can_write(name, args)
                 and isinstance(outcome, dict)
                 and (

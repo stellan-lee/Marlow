@@ -45,6 +45,8 @@ import tempfile
 import threading
 import time
 import requests
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from typing import Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
 from marlow_constants import get_marlow_home
@@ -1640,6 +1642,95 @@ def _truncate_snapshot(snapshot_text: str, max_chars: int = 8000) -> str:
 # Browser Tool Functions
 # ============================================================================
 
+_owner_preflight = ContextVar("owner_navigation_preflight", default=False)
+
+
+@contextmanager
+def owner_navigation_preflight():
+    """Enable certificate checks only for the host-authorized owner call."""
+    token = _owner_preflight.set(True)
+    try:
+        yield
+    finally:
+        _owner_preflight.reset(token)
+
+
+def _probe_navigation_tls(target, proxy, addresses):
+    """Verify a TLS handshake without sending HTTP to the destination."""
+    import http.client
+    import ipaddress
+    import socket
+    import ssl
+    import urllib.parse
+
+    from tools.url_safety import _BLOCKED_HOSTNAMES, _is_blocked_ip
+
+    host = target.hostname
+    if (target.scheme != "https" or target.port not in (None, 443)
+            or target.username is not None or len(host) > 253
+            or host in _BLOCKED_HOSTNAMES or host.endswith((".local", ".internal", ".localhost"))
+            or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+            or os.getenv("AGENT_BROWSER_PROXY") or "--proxy" in os.getenv("AGENT_BROWSER_ARGS", "")):
+        return
+    if proxy:
+        # A managed loopback proxy resolves the target itself. Do not leak
+        # its DNS queries locally or fall back to a direct connection.
+        route = urllib.parse.urlsplit(proxy)
+        if (route.scheme != "http" or route.hostname not in {"127.0.0.1", "::1"}
+                or not route.port or route.username is not None or route.path not in ("", "/")
+                or route.query or route.fragment):
+            return
+        with closing(http.client.HTTPSConnection(
+            route.hostname, route.port, timeout=2, context=ssl.create_default_context(),
+        )) as connection:
+            connection.set_tunnel(host, 443)
+            connection.connect()
+        return
+
+    # Pin the selected address so there is no second DNS lookup between
+    # checking all results and connecting. Use the original name for SNI.
+    ips = [ipaddress.ip_address(info[4][0]) for info in addresses]
+    if not ips or any(_is_blocked_ip(ip) for ip in ips):
+        return
+    with closing(socket.create_connection((str(ips[0]), 443), timeout=2)) as sock:
+        with ssl.create_default_context().wrap_socket(sock, server_hostname=host):
+            pass
+
+
+def _local_navigation_error(url: str) -> Optional[str]:
+    """Only failures before opening the browser can prove no page request was sent."""
+    import http.client
+    import socket
+    import ssl
+    import urllib.parse
+    import urllib.request
+
+    try:
+        target = urllib.parse.urlsplit(url)
+        host = target.hostname
+        if target.scheme not in {"http", "https"} or not host:
+            return None
+        proxies = urllib.request.getproxies()
+        proxy = proxies.get(target.scheme) or proxies.get("all")
+        if proxy and urllib.request.proxy_bypass(host):
+            proxy = None
+        addresses = []
+        if not proxy:
+            try:
+                addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                return "ERR_NAME_NOT_RESOLVED" if exc.errno == socket.EAI_NONAME else None
+        if _owner_preflight.get():
+            try:
+                _probe_navigation_tls(target, proxy, addresses)
+            except ssl.SSLCertVerificationError:
+                return "ERR_CERT_AUTHORITY_INVALID"
+    except (OSError, ValueError, http.client.HTTPException):
+        # A timeout or unavailable probe says nothing about browser success.
+        pass
+    return None
+
+
 def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     """
     Navigate to a URL in the browser.
@@ -1680,6 +1771,14 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     # Get session info to check if this is a new session
     # (will create one with features logged if not exists)
     session_info = _get_session_info(nav_session_key)
+    if session_info.get("features", {}).get("local"):
+        error = _local_navigation_error(url)
+        if error:
+            return json.dumps({
+                "success": False,
+                "error": f"Navigation failed: net::{error}",
+                "navigation_started": False,
+            })
     is_first_nav = session_info.get("_first_nav", True)
 
     # Auto-start recording if configured and this is first navigation

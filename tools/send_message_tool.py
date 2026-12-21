@@ -542,6 +542,8 @@ def _handle_interactive_cross_conversation_send(
         return json.dumps(_error(f"Interactive delivery failed: {exc}"))
 
     if isinstance(send_result, dict) and send_result.get("success"):
+        from agent.codex_recovery import delivered
+        delivered(turn.session_key, send_result)
         pending_delivery_mod.finish(
             request_id,
             state=pending_delivery_mod.PendingDeliveryState.SENT,
