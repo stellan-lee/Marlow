@@ -63,7 +63,10 @@ def _text(raw: object) -> str:
 def _telegram_message(update) -> Incoming | None:
     # Deliberately exclude edited, business and channel updates and replies
     # relayed by a different bot. Do not flatten private topics together.
-    msg = update.message
+    return telegram_message(update.message)
+
+
+def telegram_message(msg) -> Incoming | None:
     if not msg or msg.chat.type != "private":
         return None
     sender = msg.from_user
@@ -193,7 +196,12 @@ class Telegram:
                 await asyncio.sleep(2)
 
     async def send(self, chat: str, text: str, token: str) -> str | None:
-        msg = await self.bot.send_message(
+        return await self.send_text(self.bot, chat, text)
+
+    @staticmethod
+    async def send_text(bot, chat: str, text: str, *, reply_markup=None) -> str | None:
+        msg = await bot.send_message(
+            **({"reply_markup": reply_markup} if reply_markup is not None else {}),
             chat_id=int(chat),
             text=text,
             parse_mode=None,

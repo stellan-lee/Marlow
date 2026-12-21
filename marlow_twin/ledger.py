@@ -203,6 +203,7 @@ class Turn:
         return json.dumps(
             dict(
                 config=self.settings.fingerprint,
+                origin=self.token,
                 generation=self.mem.generation
                 if self.check_memory and self.owner
                 else None,

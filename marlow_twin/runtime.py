@@ -67,7 +67,8 @@ class Runtime:
             if usage := getattr(model, "last_usage", None):
                 turn.usage.append(usage)
 
-    def accept(self, principal: str, route: str, message_id: str, text: str):
+    def accept(self, principal: str, route: str, message_id: str, text: str,
+               *, replace_interrupted: bool = False):
         if not self.settings.current():
             raise PermissionError("Profile changed")
         if not all(
@@ -87,6 +88,14 @@ class Runtime:
                 if value != prior[0]:
                     raise MemoryConflict("Message identity reused with new body")
                 return None
+            if replace_interrupted:
+                # Only for a serialized command host. An abandoned reply must
+                # neither replay nor block the next distinct owner command.
+                db.execute(
+                    """UPDATE twin_turns SET state='cancelled',body=NULL,stamp=NULL
+                       WHERE actor=? AND route=? AND state IN ('accepted','ready')""",
+                    (principal, route),
+                )
             if (
                 route == "local"
                 and db.execute(
@@ -188,7 +197,47 @@ class Runtime:
             message = _INVALID
         Runtime._ready(t, message)
 
-    def process(self, token: str):
+    def preview_for(self, principal, route, *, token=None, receipt=None, allow_automatic=True):
+        """Bind a preview to its outgoing turn or to a verified delivery receipt."""
+        actor = self.settings.identity(principal)
+        with self.session() as mem, mem.atomic():
+            item = mem.db.execute(
+                "SELECT * FROM twin_previews WHERE scope=? AND expires>?",
+                (digest(actor, route), mem.now()),
+            ).fetchone()
+            if not item:
+                return None
+            # Earlier teaching previews already stored their originating event.
+            origin = json.loads(item["stamp"]).get("origin")
+            if not origin and item["action"] in ("lesson", "lessons"):
+                origin = json.loads(item["data"]).get("event")
+            row = mem.db.execute(
+                "SELECT * FROM twin_turns WHERE token=? AND actor=? AND route=? AND fingerprint=?",
+                (origin, principal, route, self.settings.fingerprint),
+            ).fetchone()
+            if not row or not Turn(self.settings, mem, dict(row)).valid(item["stamp"]):
+                return None
+            if row["result"] == "automatic_lesson" and not allow_automatic:
+                return None
+            if token is not None:
+                if token != origin or row["state"] != "sending":
+                    return None
+            elif not receipt or row["state"] != "sent" or row["receipt"] != receipt:
+                return None
+            return item["action"], item["code"], digest(dict(item))[:32]
+
+    @staticmethod
+    def _start_automatic_lesson(t):
+        if not t.owner or not t.row["body"].startswith("教我 "):
+            raise PermissionError
+        pending = t.one(
+            "SELECT stamp FROM twin_previews WHERE scope=? AND expires>?", t.scope, t.now()
+        )
+        if pending and t.valid(pending["stamp"]):
+            raise Reject("请先确认或取消上一张卡片，再发这条判断。")
+        t.result = "automatic_lesson"
+
+    def process(self, token: str, *, expected_preview=None, automatic_lesson=False):
         with self.session() as mem:
             with mem.atomic():
                 row = mem.db.execute(
@@ -217,6 +266,16 @@ class Runtime:
                     raise MemoryConflict("Process earlier messages first")
                 try:
                     with mem.atomic():
+                        if automatic_lesson:
+                            self._start_automatic_lesson(t)
+                        if expected_preview is not None:
+                            # Recheck both decisions inside the write transaction.
+                            # Plain cancellation otherwise clears the newest preview.
+                            item = t.one("SELECT * FROM twin_previews WHERE scope=?", t.scope)
+                            if (not item or item["expires"] <= t.now()
+                                    or digest(dict(item))[:32] != expected_preview
+                                    or not t.valid(item["stamp"])):
+                                raise Reject("这张卡片已失效，请使用最新预览。")
                         plan = dialogue.dispatch(
                             t, lambda **kwargs: self._complete(t, **kwargs)
                         )
@@ -259,6 +318,8 @@ class Runtime:
                     with mem.atomic():
                         if not t.valid(stamp):
                             raise MemoryConflict
+                        if automatic_lesson:
+                            self._start_automatic_lesson(t)
                         if error:
                             if not plan.fail:
                                 raise Reject(error)
@@ -354,15 +415,17 @@ class Runtime:
                 return "已放弃本机待处理请求或回执。已提交的更改保持不变。"
         return self._read_local(token)
 
-    def local(self, text, *, principal=None, route="local", message_id=None):
+    def local(self, text, *, principal=None, route="local", message_id=None,
+              automatic_lesson=False, expected_preview=None):
         actor = self.settings.owner if principal is None else principal
         token = self.accept(actor, route, message_id or uuid.uuid4().hex, text)
         if not token:
             return ""
-        return self._read_local(token)
+        return self._read_local(token, automatic_lesson=automatic_lesson,
+                                expected_preview=expected_preview)
 
-    def _read_local(self, token):
-        self.process(token)
+    def _read_local(self, token, *, automatic_lesson=False, expected_preview=None):
+        self.process(token, automatic_lesson=automatic_lesson, expected_preview=expected_preview)
         body = self.claim(token)
         if body is not None:
             self.finish(token, "local-return")
