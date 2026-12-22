@@ -192,8 +192,11 @@ class Telegram:
                     raise ChannelError("Telegram 积压了过多未处理更新，请先核对旧服务")
                 await asyncio.sleep(2)
 
-    async def send(self, chat: str, text: str, token: str) -> str | None:
+    async def send(
+        self, chat: str, text: str, token: str, *, quiet: bool = False
+    ) -> str | None:
         msg = await self.bot.send_message(
+            **({"disable_notification": True} if quiet else {}),
             chat_id=int(chat),
             text=text,
             parse_mode=None,
