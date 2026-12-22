@@ -65,6 +65,7 @@ def project(key, rule, pr, now):
     result.update(
         item="gh:" + key,
         rev=time.time_ns(),
+        observed=now,
         state=state,
         evidence=key,
         summary=rule["goal"] + " · " + summary,

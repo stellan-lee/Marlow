@@ -86,3 +86,20 @@ python -m marlow_twin.watch history --live
 ```
 
 同一模式只开一个 worker。送达前再次校验本人绑定、版本和有效时间。uncertain 表示可能已经发出，请查私聊再处理，不会自动重试。过时或撤回会作废待发内容，已发出的私聊无法追回。绑定改变后停进程并隔离原档案数据，使用新档案重新授权，不能修改旧库的身份。配置变化时未处理的旧指纹批次会阻止消费，需在本人私有目录检查并隔离相应 inbox 文件后重新提交。数据库及导出文件应保存在本机私有目录，历史记录未自动轮转。
+
+## 复盘有效性
+
+用 history 的 id 标记一条候选。rate、history 和 report 默认读影子库，线上记录另加 --live。已撤回的事项不保留评分。
+
+```sh
+python -m marlow_twin.watch history
+python -m marlow_twin.watch rate 2 useful
+python -m marlow_twin.watch rate 1 missed
+python -m marlow_twin.watch report
+```
+
+拟发或已发用 useful / early / late / known / wrong，静默用 missed / correct-silence。report 分列未评分项。完全没进入系统的事项需要从外部验收记录独立抽样，不可只从已评分记录计算召回率。评分仅用于复盘，不能自动变成授权或长期偏好。
+
+可选 observed 字段是最近一次实际核验时间，不能晚于入库时间。只有在承诺点之后再次核验仍为 failed，才报仍受阻。旧观测跨过承诺点只报缺失完成证据。
+
+较长的离线测试可执行 `PYTHONPATH=. python scripts/watch_soak.py`，约 17 分钟，两个重启、一个无日期复核、延迟进展、撤销和重复事件。它使用临时档案、虚构编号和内存出口，不会访问 Telegram。

@@ -47,7 +47,7 @@ TITLES = dict(
     delay="承诺时间已过，仍受阻",
 )
 FLAGS = {"gap", "known", "alternate"}
-DATES = {"due", "review", "window"}
+DATES = {"due", "review", "window", "observed"}
 
 
 def validate(f):
@@ -115,7 +115,8 @@ def decide(f, now):
     if state in PROGRESS:
         return "L", "progress", wake
     if 0 < (f.get("due") or 0) <= now:
-        return "L", "delay" if state == "failed" else "missing", wake
+        confirmed = state == "failed" and f["due"] <= (f.get("observed") or 0) <= now
+        return "L", "delay" if confirmed else "missing", wake
     if state == "failed":
         return "L", "blocked", wake
     if 0 < (f.get("review") or 0) <= now:
@@ -144,6 +145,8 @@ class Watch:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS votes(
+          id INTEGER PRIMARY KEY, label TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owner(scope TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS work(
           item TEXT PRIMARY KEY, rev INTEGER, data TEXT, wake INTEGER, last TEXT);
@@ -172,6 +175,8 @@ class Watch:
         with self.db:
             for f in inputs:
                 validate(f)
+                if (f.get("observed") or 0) > now:
+                    raise ValueError("future observation")
                 item = f["item"]
                 old = self.db.execute(
                     "SELECT * FROM work WHERE item=?", (item,)
@@ -182,6 +187,10 @@ class Watch:
                         raise ValueError("conflicting revision")
                     continue
                 if f["state"] == "revoked":
+                    self.db.execute(
+                        "DELETE FROM votes WHERE id IN (SELECT id FROM history WHERE item=?)",
+                        (item,),
+                    )
                     self.db.execute("DELETE FROM history WHERE item=?", (item,))
                 self.db.execute(
                     """INSERT INTO work VALUES (?,?,?,?,NULL)
@@ -324,6 +333,11 @@ async def deliver(w, settings, channel, clock=time.time, one=False):
                 from .watch_github import config, project, read_pr
 
                 key = row["item"][3:]
+                rules = config(settings)
+                if key not in rules:
+                    with w.db:
+                        w.finish(row["id"], "obsolete")
+                    return
                 pr = await read_pr(key)
                 rules = config(settings)
                 old = json.loads(
@@ -336,7 +350,11 @@ async def deliver(w, settings, channel, clock=time.time, one=False):
                 )
 
                 def meaning(data):
-                    return {k: v for k, v in data.items() if k not in ("rev", "until")}
+                    return {
+                        k: v
+                        for k, v in data.items()
+                        if k not in ("rev", "until", "observed")
+                    }
 
                 if not fresh or meaning(old) != meaning(fresh):
                     with w.db:
@@ -344,7 +362,10 @@ async def deliver(w, settings, channel, clock=time.time, one=False):
                     if fresh:
                         w.step(int(clock()), [fresh])
                     return
-            # Another client may have cancelled while we awaited a remote read.
+                if one:
+                    # The worker can receive a newer snapshot during a gh call.
+                    consume(settings, w, spool(paths(settings, True)[1]))
+            # Never replay an obsolete claim.
             current = w.db.execute(
                 "SELECT rev,data FROM work WHERE item=?", (row["item"],)
             ).fetchone()
@@ -511,10 +532,13 @@ async def run_live(settings):
         await channel.close()
 
 
-def history(settings, live):
+LABELS = ("useful", "early", "late", "known", "wrong", "missed", "correct-silence")
+
+
+def history(settings, live, vote=None, report=False):
     db, _ = paths(settings, live)
     _private(db)
-    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(db.as_uri() + ("?mode=rw" if vote else "?mode=ro"), uri=True)
     try:
         scope = digest(
             settings.owner,
@@ -524,7 +548,33 @@ def history(settings, live):
         if conn.execute("SELECT scope FROM owner").fetchone() != (scope,):
             raise PermissionError("scope changed")
         conn.row_factory = sqlite3.Row
-        for row in conn.execute("SELECT * FROM history ORDER BY id DESC LIMIT 100"):
+        if vote:
+            n, label = vote
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT level,status FROM history WHERE id=?", (n,)
+                ).fetchone()
+                if (
+                    not row
+                    or not settings.current()
+                    or row["status"] not in {"shadow", "sent", "silent"}
+                ):
+                    raise ValueError("expected a terminal decision")
+                if label not in LABELS or (label in {"missed", "correct-silence"}) != (
+                    row["level"] == "S"
+                ):
+                    raise ValueError("invalid verdict for disposition")
+                conn.execute("INSERT OR REPLACE INTO votes VALUES(?,?)", (n, label))
+            return
+        if report:
+            query = """SELECT level,status,coalesce(label,'unrated') verdict,count(*) n
+                     FROM history LEFT JOIN votes USING(id)
+                     GROUP BY level,status,label ORDER BY level,status,label"""
+        else:
+            query = """SELECT h.*,v.label FROM history h LEFT JOIN votes v USING(id)
+                     ORDER BY h.id DESC LIMIT 100"""
+        for row in conn.execute(query):
             print(json.dumps(dict(row), ensure_ascii=False))
     finally:
         conn.close()
@@ -535,6 +585,11 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for cmd in ("run", "submit", "history"):
         sub.add_parser(cmd).add_argument("--live", action="store_true")
+    rating = sub.add_parser("rate")
+    rating.add_argument("--live", action="store_true")
+    rating.add_argument("id", type=int)
+    rating.add_argument("label", choices=LABELS)
+    sub.add_parser("report").add_argument("--live", action="store_true")
     sub.add_parser("replay").add_argument("--until", type=int, required=True)
     sub.add_parser("analyze").add_argument(
         "--allow-model", action="store_true", required=True
@@ -548,6 +603,10 @@ def main():
     settings = load()
     if args.cmd == "run":
         asyncio.run(run_live(settings) if args.live else serve(settings))
+    elif args.cmd == "rate":
+        history(settings, args.live, (args.id, args.label))
+    elif args.cmd == "report":
+        history(settings, args.live, report=True)
     elif args.cmd == "history":
         history(settings, args.live)
     elif args.cmd == "analyze":

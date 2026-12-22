@@ -469,6 +469,53 @@ class Service(unittest.IsolatedAsyncioTestCase):
             "候选",
         )
 
+    async def test_older_evidence_cannot_prove_delay(self):
+        before = event("failed", due=200, observed=100)
+        self.assertEqual(replay([(100, before)], 300)[-1][2], "missing")
+        after = event("failed", 2, due=200, observed=210)
+        self.assertEqual(replay([(210, after)], 300)[-1][2], "delay")
+        with self.assertRaises(ValueError):
+            replay([(100, after)], 300)
+
+    async def test_shadow_verdict_and_retraction(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from marlow_twin.config import digest
+        from marlow_twin.watch import history, paths
+
+        path, _ = paths(self.settings, False)
+        w = Watch(path, profile=digest("me", "sandbox", "shadow"))
+        path.chmod(0o600)
+        self.addCleanup(w.db.close)
+        w.step(100, [event()])
+        history(self.settings, False, (1, "missed"))
+        with self.assertRaises(ValueError):
+            history(self.settings, False, (1, "useful"))
+        with redirect_stdout(io.StringIO()) as out:
+            history(self.settings, False, report=True)
+        self.assertEqual(json.loads(out.getvalue())["verdict"], "missed")
+        w.step(110, [event("revoked", 2, summary="-", evidence="-")])
+        self.assertFalse(w.db.execute("SELECT * FROM votes").fetchall())
+
+    async def test_overlapping_queues_do_not_cross(self):
+        from marlow_twin.watch import consume, paths, spool, submit
+
+        await submit(self.settings, False, [event("passed", until=3000000000)])
+        w = Watch(live=True)
+        self.addCleanup(w.db.close)
+        consume(self.settings, w, spool(paths(self.settings, True)[1]))
+        self.assertEqual(w.db.execute("SELECT count(*) FROM work").fetchone()[0], 0)
+
+    async def test_expired_window_cannot_repeat(self):
+        events = [
+            (100, event("pending", window=300)),
+            (150, event("pending", 2, window=300, evidence="forward")),
+            (310, event("pending", 3, window=300)),
+        ]
+        rows = replay(events, 400)
+        self.assertEqual([r[0] for r in rows if r[1] == "I"], [100])
+
 
 def benchmark(model=None):
     """Model path receives only host clocks and synthetic observations, never labels."""
