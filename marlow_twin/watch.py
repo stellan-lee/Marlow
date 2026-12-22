@@ -591,21 +591,37 @@ def history(settings, live, vote=None, report=False):
         conn.close()
 
 
-def main():
+def delivery_options(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="owner Telegram DM (default)")
+    mode.add_argument(
+        "--shadow",
+        dest="live",
+        action="store_false",
+        help="isolated local observations only",
+    )
+    parser.set_defaults(live=True)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     for cmd in ("run", "submit", "history"):
-        sub.add_parser(cmd).add_argument("--live", action="store_true")
+        delivery_options(sub.add_parser(cmd))
     rating = sub.add_parser("rate")
-    rating.add_argument("--live", action="store_true")
+    delivery_options(rating)
     rating.add_argument("id", type=int)
     rating.add_argument("label", choices=LABELS)
-    sub.add_parser("report").add_argument("--live", action="store_true")
+    delivery_options(sub.add_parser("report"))
     sub.add_parser("replay").add_argument("--until", type=int, required=True)
     sub.add_parser("analyze").add_argument(
         "--allow-model", action="store_true", required=True
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     if args.cmd == "replay":
         rows = [snapshot(line) for line in sys.stdin if line.strip()]
         for result in replay([(r.pop("at"), r) for r in rows], args.until):
@@ -613,7 +629,17 @@ def main():
         return
     settings = load()
     if args.cmd == "run":
-        asyncio.run(run_live(settings) if args.live else serve(settings))
+        if args.live:
+            route(settings)
+            if not os.getenv("TELEGRAM_BOT_TOKEN"):
+                raise SystemExit(
+                    "Live mode requires TELEGRAM_BOT_TOKEN. For offline testing use run --shadow."
+                )
+            print("Live · Telegram owner DM only", file=sys.stderr)
+            asyncio.run(run_live(settings))
+        else:
+            print("Shadow · local only", file=sys.stderr)
+            asyncio.run(serve(settings))
     elif args.cmd == "rate":
         history(settings, args.live, (args.id, args.label))
     elif args.cmd == "report":

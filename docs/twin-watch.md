@@ -1,6 +1,6 @@
 # 主动跟进工程与客户交付
 
-在已有 Twin 的 Python 3.11+ 环境中，从仓库根目录运行。支持本地 macOS 与 Linux。这个服务独立于初审，不启动 Codex，不使用访客的私聊。默认只写观察记录。线上出口仅有该档案绑定的 Telegram 本人私聊。普通进展静音，只有正在缩短的行动窗口会响铃，设备设置仍可能屏蔽声音。
+在已有 Twin 的 Python 3.11+ 环境中，从仓库根目录运行。支持本地 macOS 与 Linux。这个服务独立于初审，不启动 Codex，不使用访客的私聊。启动 Watch 默认使用 Live。升级时请同时检查旧的启动脚本和生产者，无参数的 run 和 submit 现在会使用线上队列。线上出口仅有该档案绑定的 Telegram 本人私聊。普通进展静音，只有正在缩短的行动窗口会响铃，设备设置仍可能屏蔽声音。
 
 ## 先跑离线验收
 
@@ -19,20 +19,20 @@ EOF
 
 可选的 `PYTHONPATH=. python tests/test_watch.py --model MODEL_ID` 会通过 MARLOW_TWIN_API_KEY 将合成观测发给配置的模型，产生费用。该路径不给模型状态或正确答案，仍提供宿主确认的时钟、已知状态、可见性和行动信息。记录每题差异。不要将默认回放成绩当作文本理解能力或真人认可率。
 
-## 启动观察
+## 本地测试（显式选择 --shadow）
 
 显式设置 MARLOW_HOME 指向包含 twin.json 的档案，在各终端使用同一环境。权限为 0600，配置 timezone 为项目使用的 IANA 时区。未设置时继承 Twin 的 UTC。以下命令均为前台进程。
 
 ```sh
-python -m marlow_twin.watch run
+python -m marlow_twin.watch run --shadow
 ```
 
 在另一终端提交已经核对的交付事实。这也可以接在授权的导出或业务事件处理程序之后。示例约两分钟后只回看一次，期间没有新输入也会唤醒。
 
 ```sh
 now=$(date +%s)
-printf '{"item":"样品验收","rev":%s,"state":"waiting","summary":"仍等第二组弱信号记录","evidence":"QA-42","review":%s,"until":%s}\n' "$now" "$((now+120))" "$((now+86400))" | python -m marlow_twin.watch submit
-python -m marlow_twin.watch history
+printf '{"item":"样品验收","rev":%s,"state":"waiting","summary":"仍等第二组弱信号记录","evidence":"QA-42","review":%s,"until":%s}\n' "$now" "$((now+120))" "$((now+86400))" | python -m marlow_twin.watch submit --shadow
+python -m marlow_twin.watch history --shadow
 ```
 
 history 展示最近 100 次判断。进程休眠时输入落盘，恢复后先吃完积压快照，再执行到期复核和通知。使用私有目录、原子文件、命名管道和 SQLite，进程等待新事件或最近的一个复核时间。没有循环的模型调用。submit 只表示入队，不代表已经处理或送达。
@@ -72,24 +72,24 @@ history 展示最近 100 次判断。进程休眠时输入落盘，恢复后先�
 echo '{"item":"现场实测","rev":1,"until":1900000000,"sources":{"QA-7":"共享现场仅完成一台，双接待验证"}}' | python -m marlow_twin.watch analyze --allow-model
 ```
 
-## 启用 Telegram
+## 启动 Telegram（默认 Live）
 
-使用已配对的 [Telegram Twin 档案](twin-gateway.md)，显式向进程环境提供 TELEGRAM_BOT_TOKEN。服务复用绑定与 SDK 发送，不启动第二个 getUpdates 消费者。测试与线上队列独立，线上不会重发影子历史。逐个前台进程使用相同档案。
+使用已配对的 [Telegram Twin 档案](twin-gateway.md)，显式向进程环境提供 TELEGRAM_BOT_TOKEN。服务复用绑定与 SDK 发送，不启动第二个 getUpdates 消费者。测试与线上队列独立，线上不会重发影子历史。逐个前台进程使用相同档案。仍兼容 --live。测试时 run、submit、watch_github、history、rate 和 report 都要显式使用 --shadow。replay 始终离线，analyze 只输出候选。
 
 ```sh
-python -m marlow_twin.watch run --live
+python -m marlow_twin.watch run
 # 另一终端，按需启用 GitHub 来源
-python -m marlow_twin.watch_github --live
+python -m marlow_twin.watch_github
 # 已核实的客户交付快照
-python -m marlow_twin.watch submit --live < verified.jsonl
-python -m marlow_twin.watch history --live
+python -m marlow_twin.watch submit < verified.jsonl
+python -m marlow_twin.watch history
 ```
 
 同一模式只开一个 worker。送达前再次校验本人绑定、版本和有效时间。uncertain 表示可能已经发出，请查私聊再处理，不会自动重试。过时或撤回会作废待发内容，已发出的私聊无法追回。绑定改变后停进程并隔离原档案数据，使用新档案重新授权，不能修改旧库的身份。配置变化时未处理的旧指纹批次会阻止消费，需在本人私有目录检查并隔离相应 inbox 文件后重新提交。数据库及导出文件应保存在本机私有目录，历史记录未自动轮转。
 
 ## 复盘有效性
 
-用 history 的 id 标记一条候选。rate、history 和 report 默认读影子库，线上记录另加 --live。已撤回的事项不保留评分。
+用 history 的 id 标记一条候选。rate、history 和 report 默认使用线上库，测试记录另加 --shadow。已撤回的事项不保留评分。
 
 ```sh
 python -m marlow_twin.watch history

@@ -10,7 +10,7 @@ import re
 import time
 
 from .config import _private, load
-from .watch import snapshot, submit, validate
+from .watch import delivery_options, route, snapshot, submit, validate
 
 
 def config(settings):
@@ -157,9 +157,16 @@ async def serve(settings, live, port):
         await runner.cleanup()
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true")
+    delivery_options(parser)
     parser.add_argument("--port", type=int, default=8971)
-    args = parser.parse_args()
-    asyncio.run(serve(load(), args.live, args.port))
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    settings = load()
+    if args.live:
+        route(settings)
+    asyncio.run(serve(settings, args.live, args.port))

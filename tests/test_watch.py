@@ -532,6 +532,33 @@ class Service(unittest.IsolatedAsyncioTestCase):
         self.assertIn("forward", row["body"])
 
 
+class DeliveryDefaults(unittest.TestCase):
+    def test_cli_defaults(self):
+        from marlow_twin.watch import parse_args
+        from marlow_twin.watch_github import parse_args as github
+
+        for parse, argv in (
+            [(github, [])]
+            + [(parse_args, [cmd]) for cmd in ("run", "submit", "history", "report")]
+            + [(parse_args, ["rate", "2", "known"])]
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(parse(argv).live)
+                self.assertTrue(parse([*argv, "--live"]).live)
+                self.assertFalse(parse([*argv, "--shadow"]).live)
+        self.assertFalse(hasattr(parse_args(["replay", "--until", "100"]), "live"))
+        self.assertFalse(hasattr(parse_args(["analyze", "--allow-model"]), "live"))
+
+    def test_conflicting_modes_rejected(self):
+        import contextlib
+        import io
+
+        from marlow_twin.watch import parse_args
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["submit", "--live", "--shadow"])
+
+
 def benchmark(model=None):
     """Model path receives only host clocks and synthetic observations, never labels."""
     from marlow_twin.watch_extract import extract
