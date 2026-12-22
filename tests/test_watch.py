@@ -516,6 +516,21 @@ class Service(unittest.IsolatedAsyncioTestCase):
         rows = replay(events, 400)
         self.assertEqual([r[0] for r in rows if r[1] == "I"], [100])
 
+    async def test_material_state_change_restarts_hold_even_with_identical_summary(
+        self,
+    ):
+        w = Watch(live=True)
+        self.addCleanup(w.db.close)
+        w.step(36000, [event("partial", until=60000)])
+        w.step(36080, [event("passed", 2, until=60000)])
+        w.step(36100, [event("passed", 3, until=60000, evidence="forward")])
+        self.assertEqual(w.next_time(), 36680)
+        self.assertIsNone(w.claim(36600))
+        row = w.claim(36680)
+        self.assertEqual(row["rev"], 3)
+        self.assertIn("本项已通过", row["body"])
+        self.assertIn("forward", row["body"])
+
 
 def benchmark(model=None):
     """Model path receives only host clocks and synthetic observations, never labels."""

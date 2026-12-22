@@ -125,7 +125,12 @@ def decide(f, now):
 
 
 def render(f, reason, zone):
-    lines = [f"{f['item']} · {TITLES[reason]}", f["summary"]]
+    label = TITLES[reason]
+    if reason == "progress":
+        label = {"passed": "本项已通过", "partial": "部分进展", "changed": "计划变化"}[
+            f["state"]
+        ]
+    lines = [f"{f['item']} · {label}", f["summary"]]
     if f.get("action") and reason not in ("review", "progress"):
         if f.get("window") and reason not in ("missing", "delay"):
             end = datetime.fromtimestamp(f["window"], zone)
@@ -211,7 +216,13 @@ class Watch:
         level, reason, wake = decide(f, now)
         # The source revision, evidence ID and freshness renewal are not news.
         signature = digest(
-            level, reason, f["summary"], f.get("action"), f.get("window"), f.get("due")
+            level,
+            reason,
+            f["state"],
+            f["summary"],
+            f.get("action"),
+            f.get("window"),
+            f.get("due"),
         )
         if reason == "review":
             signature = digest("review", f["review"])
