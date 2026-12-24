@@ -79,6 +79,7 @@ def _get_platform_tools(config,platform,*,include_default_mcp_servers=True):
  else:
   chosen=passthrough&active; passthrough-=active; enabled|=(chosen or active) if include_default_mcp_servers else chosen
  enabled|=passthrough
+ if platform=="teams" and not explicit:enabled.add("teams_chat_history")
  disabled={str(x) for x in (config.get("agent") or {}).get("disabled_toolsets",[])}
  return enabled-disabled
 def _platform_toolset_summary(config,platforms=None):return {p:_get_platform_tools(config,p) for p in (platforms or _get_enabled_platforms())}

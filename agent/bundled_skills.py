@@ -11,6 +11,7 @@ from marlow_constants import get_bundled_skills_dir, get_marlow_home
 NO_BUNDLED_SKILLS_MARKER = ".no-bundled-skills"
 
 _ON_DEMAND_PATHS = (
+    Path("communication/teams-chat-context"),
     Path("devops/webhook-subscriptions"),
     Path("mcp/native-mcp"),
 )

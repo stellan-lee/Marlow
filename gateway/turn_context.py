@@ -98,6 +98,7 @@ class DeliveryHints:
     reply_to_message_id: Optional[str] = None
     notify: bool = False
     chat_type: Optional[str] = None
+    teams_history: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +143,7 @@ class TurnContext:
                     else None
                 ),
                 chat_type=getattr(source, "chat_type", None),
+                teams_history=(getattr(source, "metadata", None) or {}).get("teams_history"),
             ),
         )
 

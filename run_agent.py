@@ -507,6 +507,7 @@ class AIAgent:
             "read_file",
             "search_files",
             "session_search",
+            "teams_chat_history",
             "skills_list",
             "skill_view",
             "clarify",

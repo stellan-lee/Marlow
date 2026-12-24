@@ -1728,6 +1728,10 @@ class TeamsPlatformAdapter(BasePlatformAdapter):
         activity = getattr(event, "raw_message", None)
         if activity is None or not isinstance(getattr(event, "raw_message", None), dict):
             return event
+        if event.source and event.source.chat_type == "group":
+            from plugins.platforms.teams.chat_context import enrich
+            return await enrich(event, get_marlow_home(), self._tenant_id, self._bot_client_id,
+                                os.getenv("TEAMS_CHAT_DELEGATED_CLIENT_ID", "").strip())
         activity_obj = _activity_from_core(activity)
         return await self._enrich_thread_context(event, activity_obj)
 

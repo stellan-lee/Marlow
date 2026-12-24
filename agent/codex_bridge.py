@@ -31,6 +31,7 @@ BUSINESS_TOOLS = frozenset({
     "browser_vision",
     "vision_analyze",
     "session_search",
+    "teams_chat_history",
     "todo",
     "clarify",
     "delegate_task",
