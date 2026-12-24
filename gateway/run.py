@@ -13278,29 +13278,46 @@ class GatewayRunner:
             with _lock:
                 self._agent_cache.pop(session_key, None)
 
+    def _cached_agent_for_turn(self, session_key: str, signature: str, interrupt_depth: int):
+        """Reuse a matching agent or retire the old writer before a replacement starts."""
+        lock = getattr(self, "_agent_cache_lock", None)
+        cache = getattr(self, "_agent_cache", None)
+        if lock is None or cache is None:
+            return None
+        while True:
+            with lock:
+                retiring = getattr(self, "_retiring_agents", {}).get(session_key)
+                if retiring is None:
+                    cached = cache.get(session_key)
+                    if cached is None:
+                        return None
+                    agent, cached_signature = cached
+                    if cached_signature == signature:
+                        if hasattr(cache, "move_to_end"):
+                            cache.move_to_end(session_key)
+                        self._init_cached_agent_for_turn(agent, interrupt_depth)
+                        logger.debug("Reusing cached agent for session %s", session_key)
+                        return agent
+                    cache.pop(session_key)
+                    break
+            # Only this session waits. The cleanup worker also needs the lock.
+            retiring.join(timeout=30)
+            if retiring.is_alive():
+                raise TimeoutError("Previous session is still closing")
+        # A stale app-server still owns the persisted Codex Thread. The next
+        # agent cannot resume that Thread until this worker finishes closing it.
+        self._release_evicted_agent_soft(agent)
+        return None
+
     @staticmethod
     def _init_cached_agent_for_turn(agent: Any, interrupt_depth: int) -> None:
-        """Reset per-turn state on a cached agent before a new turn starts.
-
-        Both _last_activity_ts and _last_activity_desc are only reset for
-        fresh external turns (depth 0); they are semantically paired —
-        desc describes the activity *at* ts, so updating one without the
-        other would make get_activity_summary() misleading.
-        For interrupt-recursive turns both are preserved so the inactivity
-        watchdog can accumulate stuck-turn idle time and fire the 30-min
-        timeout (#15654).  The depth-0 reset is still needed: a session
-        idle for 29 min would otherwise trip the watchdog before the new
-        turn makes its first API call (#9051).
-        """
-        if interrupt_depth == 0:
-            agent._last_activity_ts = time.time()
-            agent._last_activity_desc = "starting new turn (cached)"
-        agent._api_call_count = 0
+        """Use the same activity tracker the watchdog reads on its first poll."""
+        agent.prepare_cached_turn(fresh=interrupt_depth == 0)
 
     def _release_evicted_agent_soft(self, agent: Any) -> None:
         """Soft cleanup for cache-evicted agents — preserves session tool state.
 
-        Called from _enforce_agent_cache_cap and _sweep_idle_cached_agents.
+        Used on replacement, capacity eviction, and idle expiry.
         Distinct from _cleanup_agent_resources (full teardown) because a
         cache-evicted session may resume at any time — its terminal
         sandbox, browser daemon, and tracked bg processes must outlive
@@ -13318,6 +13335,27 @@ class GatewayRunner:
                 self._cleanup_agent_resources(agent)
         except Exception:
             pass
+
+    def _retire_cached_agent_locked(self, key: str, agent: Any) -> None:
+        """Remove a cache entry and track its writer until teardown finishes.
+
+        Caller holds _agent_cache_lock. Start before removing the entry so
+        a thread startup failure leaves the original agent available.
+        """
+        if not hasattr(self, "_retiring_agents"):
+            self._retiring_agents = {}
+
+        def release():
+            try:
+                self._release_evicted_agent_soft(agent)
+            finally:
+                with self._agent_cache_lock:
+                    self._retiring_agents.pop(key, None)
+
+        worker = threading.Thread(target=release, daemon=True, name=f"agent-cache-evict-{key[:24]}")
+        worker.start()
+        self._retiring_agents[key] = worker
+        self._agent_cache.pop(key, None)
 
     def _enforce_agent_cache_cap(self) -> None:
         """Evict oldest cached agents when cache exceeds _AGENT_CACHE_MAX_SIZE.
@@ -13345,11 +13383,8 @@ class GatewayRunner:
         # Snapshot of agent instances that are actively mid-turn.  Use id()
         # so the lookup is O(1) and doesn't depend on AIAgent.__eq__ (which
         # MagicMock overrides in tests).
-        running_ids = {
-            id(a)
-            for a in getattr(self, "_running_agents", {}).values()
-            if a is not None and a is not _AGENT_PENDING_SENTINEL
-        }
+        running = getattr(self, "_running_agents", {})
+        running_ids = {id(a) for a in running.values()}
 
         # Walk LRU → MRU and evict excess-LRU entries that aren't mid-turn.
         # We only consider entries in the first (size - cap) LRU positions
@@ -13367,12 +13402,12 @@ class GatewayRunner:
             for key in ordered_keys[:excess]:
                 entry = _cache.get(key)
                 agent = entry[0] if isinstance(entry, tuple) and entry else None
-                if agent is not None and id(agent) in running_ids:
+                if key in running or (agent is not None and id(agent) in running_ids):
                     continue  # active mid-turn; don't evict, don't substitute
                 evict_plan.append((key, agent))
 
-        for key, _ in evict_plan:
-            _cache.pop(key, None)
+        for key, agent in evict_plan:
+            self._retire_cached_agent_locked(key, agent)
 
         remaining_over_cap = len(_cache) - _AGENT_CACHE_MAX_SIZE
         if remaining_over_cap > 0:
@@ -13382,18 +13417,11 @@ class GatewayRunner:
                 len(_cache), _AGENT_CACHE_MAX_SIZE, remaining_over_cap,
             )
 
-        for key, agent in evict_plan:
+        for key, _ in evict_plan:
             logger.info(
                 "Agent cache at cap; evicting LRU session=%s (cache_size=%d)",
                 key, len(_cache),
             )
-            if agent is not None:
-                threading.Thread(
-                    target=self._release_evicted_agent_soft,
-                    args=(agent,),
-                    daemon=True,
-                    name=f"agent-cache-evict-{key[:24]}",
-                ).start()
 
     def _sweep_idle_cached_agents(self) -> int:
         """Evict cached agents whose AIAgent has been idle > _AGENT_CACHE_IDLE_TTL_SECS.
@@ -13410,38 +13438,27 @@ class GatewayRunner:
         _lock = getattr(self, "_agent_cache_lock", None)
         if _cache is None or _lock is None:
             return 0
-        now = time.time()
         to_evict: List[tuple] = []
-        running_ids = {
-            id(a)
-            for a in getattr(self, "_running_agents", {}).values()
-            if a is not None and a is not _AGENT_PENDING_SENTINEL
-        }
+        running = getattr(self, "_running_agents", {})
+        running_ids = {id(a) for a in running.values()}
         with _lock:
             for key, entry in list(_cache.items()):
                 agent = entry[0] if isinstance(entry, tuple) and entry else None
-                if agent is None:
+                if agent is None or key in running or id(agent) in running_ids:
+                    continue  # Includes pending turns before the agent is published.
+                try:
+                    idle = agent.get_activity_summary()["seconds_since_activity"]
+                except (AttributeError, KeyError, TypeError):
                     continue
-                if id(agent) in running_ids:
-                    continue  # mid-turn — don't tear it down
-                last_activity = getattr(agent, "_last_activity_ts", None)
-                if last_activity is None:
-                    continue
-                if (now - last_activity) > _AGENT_CACHE_IDLE_TTL_SECS:
-                    to_evict.append((key, agent))
-            for key, _ in to_evict:
-                _cache.pop(key, None)
-        for key, agent in to_evict:
+                if isinstance(idle, (int, float)) and idle > _AGENT_CACHE_IDLE_TTL_SECS:
+                    to_evict.append((key, agent, idle))
+            for key, agent, _ in to_evict:
+                self._retire_cached_agent_locked(key, agent)
+        for key, _, idle in to_evict:
             logger.info(
                 "Agent cache idle-TTL evict: session=%s (idle=%.0fs)",
-                key, now - getattr(agent, "_last_activity_ts", now),
+                key, idle,
             )
-            threading.Thread(
-                target=self._release_evicted_agent_soft,
-                args=(agent,),
-                daemon=True,
-                name=f"agent-cache-idle-{key[:24]}",
-            ).start()
         return len(to_evict)
 
     async def _run_agent(
@@ -14319,20 +14336,7 @@ class GatewayRunner:
                 )
                 _cache_lock = getattr(self, "_agent_cache_lock", None)
                 _cache = getattr(self, "_agent_cache", None)
-                if _cache_lock and _cache is not None:
-                    with _cache_lock:
-                        cached = _cache.get(session_key)
-                        if cached and cached[1] == _sig:
-                            agent = cached[0]
-                            # Refresh LRU order so the cap enforcement evicts
-                            # truly-oldest entries, not the one we just used.
-                            if hasattr(_cache, "move_to_end"):
-                                try:
-                                    _cache.move_to_end(session_key)
-                                except KeyError:
-                                    pass
-                            self._init_cached_agent_for_turn(agent, _interrupt_depth)
-                            logger.debug("Reusing cached agent for session %s", session_key)
+                agent = self._cached_agent_for_turn(session_key, _sig, _interrupt_depth)
 
             if agent is None:
                 # Config changed or first message — create fresh agent
@@ -15230,7 +15234,7 @@ class GatewayRunner:
                             _parts.append(
                                 f"iteration {_a['api_call_count']}/{_a['max_iterations']}"
                             )
-                        _action = _a.get("current_tool") or _a.get("last_activity_desc")
+                        _action = _a.get("current_tool")
                         if _action:
                             _parts.append(str(_action))
                         if _parts:
@@ -15410,28 +15414,13 @@ class GatewayRunner:
 
                 _timeout_mins = int(_agent_timeout // 60) or 1
 
-                # Construct a user-facing message with diagnostic context.
+                # Keep protocol events and troubleshooting details in the log.
                 _diag_lines = [
-                    f"⏱️ Agent inactive for {_timeout_mins} min — no tool calls "
-                    f"or API responses."
+                    f"⏱️ 已连续 {_timeout_mins} 分钟没有新进展，已中断本次等待。"
                 ]
                 if _cur_tool:
-                    _diag_lines.append(
-                        f"The agent appears stuck on tool `{_cur_tool}` "
-                        f"({_secs_ago:.0f}s since last activity, "
-                        f"iteration {_iter_n}/{_iter_max})."
-                    )
-                else:
-                    _diag_lines.append(
-                        f"Last activity: {_last_desc} ({_secs_ago:.0f}s ago, "
-                        f"iteration {_iter_n}/{_iter_max}). "
-                        "The agent may have been waiting on an API response."
-                    )
-                _diag_lines.append(
-                    "To increase the limit, set agent.gateway_timeout in config.yaml "
-                    "(value in seconds, 0 = no limit) and restart the gateway.\n"
-                    "Try again, or use /reset to start fresh."
-                )
+                    _diag_lines.append(f"超时时正在调用 `{_cur_tool}`。")
+                _diag_lines.append("可以在这里继续聊，无需重置会话。")
 
                 response = {
                     "final_response": "\n".join(_diag_lines),

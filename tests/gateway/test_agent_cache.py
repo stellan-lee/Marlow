@@ -447,14 +447,9 @@ class TestAgentCacheBoundedGrowth:
         runner._agent_cache_lock = threading.Lock()
         return runner
 
-    def _fake_agent(self, last_activity: float | None = None):
-        """Lightweight stand-in; real AIAgent is heavy to construct."""
+    def _fake_agent(self, idle_seconds=0.0):
         m = MagicMock()
-        if last_activity is not None:
-            m._last_activity_ts = last_activity
-        else:
-            import time as _t
-            m._last_activity_ts = _t.time()
+        m.get_activity_summary.return_value = {"seconds_since_activity": idle_seconds}
         return m
 
     def test_cap_evicts_lru_when_exceeded(self, monkeypatch):
@@ -544,9 +539,8 @@ class TestAgentCacheBoundedGrowth:
         runner = self._bounded_runner()
         runner._cleanup_agent_resources = MagicMock()
 
-        import time as _t
-        fresh = self._fake_agent(last_activity=_t.time())
-        stale = self._fake_agent(last_activity=_t.time() - 10.0)
+        fresh = self._fake_agent()
+        stale = self._fake_agent(idle_seconds=10)
         runner._agent_cache["fresh"] = (fresh, "s1")
         runner._agent_cache["stale"] = (stale, "s2")
 
@@ -555,15 +549,15 @@ class TestAgentCacheBoundedGrowth:
         assert "stale" not in runner._agent_cache
         assert "fresh" in runner._agent_cache
 
-    def test_idle_sweep_skips_agents_without_activity_ts(self, monkeypatch):
-        """Agents missing _last_activity_ts are left alone (defensive)."""
+    def test_idle_sweep_skips_agents_without_activity_summary(self, monkeypatch):
+        """Agents missing activity tracking are left alone (defensive)."""
         from gateway import run as gw_run
 
         monkeypatch.setattr(gw_run, "_AGENT_CACHE_IDLE_TTL_SECS", 0.01)
         runner = self._bounded_runner()
         runner._cleanup_agent_resources = MagicMock()
 
-        no_ts = MagicMock(spec=[])  # no _last_activity_ts attribute
+        no_ts = MagicMock(spec=[])
         runner._agent_cache["s"] = (no_ts, "sig")
 
         assert runner._sweep_idle_cached_agents() == 0
@@ -629,9 +623,8 @@ class TestAgentCacheActiveSafety:
         return runner
 
     def _fake_agent(self, idle_seconds: float = 0.0):
-        import time as _t
         m = MagicMock()
-        m._last_activity_ts = _t.time() - idle_seconds
+        m.get_activity_summary.return_value = {"seconds_since_activity": idle_seconds}
         return m
 
     def test_cap_skips_active_lru_entry(self, monkeypatch):
@@ -787,6 +780,55 @@ class TestAgentCacheActiveSafety:
         assert "s1" in runner._agent_cache
         assert runner._cleanup_agent_resources.call_count == 0
 
+    def test_cache_eviction_skips_pending_turn(self, monkeypatch):
+        from gateway.run import _AGENT_PENDING_SENTINEL
+
+        runner = self._runner()
+        agent = self._fake_agent(idle_seconds=70816)
+        runner._agent_cache["chat"] = (agent, "sig")
+        runner._running_agents["chat"] = _AGENT_PENDING_SENTINEL
+        assert runner._sweep_idle_cached_agents() == 0
+        assert runner._agent_cache["chat"][0] is agent
+        monkeypatch.setattr("gateway.run._AGENT_CACHE_MAX_SIZE", 1)
+        runner._agent_cache["other"] = (self._fake_agent(), "sig")
+        with runner._agent_cache_lock:
+            runner._enforce_agent_cache_cap()
+        assert runner._agent_cache["chat"][0] is agent
+
+    def test_idle_replacement_waits_for_writer_without_blocking_other_chats(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        runner = self._runner()
+        runner._agent_cache["old"] = (self._fake_agent(idle_seconds=70816), "sig")
+        closing = threading.Event()
+        finish = threading.Event()
+        closed = threading.Event()
+        entered = threading.Event()
+
+        def release(agent):
+            closing.set()
+            finish.wait(5)
+            closed.set()
+
+        def resume():
+            entered.set()
+            assert runner._cached_agent_for_turn("old", "sig", 0) is None
+            return closed.is_set()
+
+        runner._release_evicted_agent_soft = release
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                assert runner._sweep_idle_cached_agents() == 1
+                assert closing.wait(2)
+                same = pool.submit(resume)
+                assert entered.wait(2)
+                other = pool.submit(runner._cached_agent_for_turn, "other", "sig", 0)
+                assert other.result(timeout=2) is None
+                assert not same.done()
+            finally:
+                finish.set()
+            assert same.result(timeout=2)
+
     def test_eviction_does_not_close_active_agent_client(self, monkeypatch):
         """Live test: evicting an active agent does NOT null its .client.
 
@@ -802,7 +844,6 @@ class TestAgentCacheActiveSafety:
 
         # Build a proper fake agent whose close() matches AIAgent's contract.
         active = MagicMock()
-        active._last_activity_ts = __import__("time").time()
         active.client = MagicMock()  # simulate an OpenAI client
         def _real_close():
             active.client = None  # mirrors run_agent.py:3299
@@ -1061,136 +1102,27 @@ class TestAgentCacheIdleResume:
         )
 
 
-
-
-
-_FAKE_NOW = 10_000.0  # Fixed epoch for deterministic time assertions
-
-
 class TestCachedAgentInactivityReset:
-    """Inactivity-clock reset must be gated on _interrupt_depth == 0.
-
-    On interrupt-recursive turns (_interrupt_depth > 0) the clock must
-    keep accumulating so the inactivity watchdog can fire when a turn is
-    stuck in an interrupt loop.  Resetting unconditionally prevented the
-    30-min timeout from triggering (#15654).  The depth-0 reset is still
-    needed: a session idle for 29 min must not trip the watchdog before
-    the new turn makes its first API call (#9051).
-    """
-
-    def _fake_agent(self, stale_seconds: float = 1800.0):
-        m = MagicMock()
-        m._last_activity_ts = _FAKE_NOW - stale_seconds
-        m._api_call_count = 10
-        m._last_activity_desc = "previous turn activity"
-        return m
-
-    def test_fresh_turn_resets_idle_clock(self):
-        """interrupt_depth=0: clock resets so a post-idle turn gets a
-        fresh 30-min inactivity window (guard for #9051)."""
+    def test_interrupt_reentry_preserves_stuck_time(self):
         from gateway.run import GatewayRunner
+        from run_agent import AIAgent
 
-        agent = self._fake_agent(stale_seconds=1800.0)
-        old_ts = agent._last_activity_ts
-
-        with patch("gateway.run.time") as mock_time:
-            mock_time.time.return_value = _FAKE_NOW
-            GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=0)
-
-        assert agent._last_activity_ts == _FAKE_NOW, (
-            "_last_activity_ts was not reset on a fresh turn (interrupt_depth=0)"
-        )
-        assert agent._last_activity_ts > old_ts, (
-            "Stale idle time should be cleared so the new turn gets a fresh window"
-        )
-
-    def test_fresh_turn_resets_desc(self):
-        """interrupt_depth=0: description is updated to reflect the new turn."""
-        from gateway.run import GatewayRunner
-
-        agent = self._fake_agent()
-
-        with patch("gateway.run.time") as mock_time:
-            mock_time.time.return_value = _FAKE_NOW
-            GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=0)
-
-        assert agent._last_activity_desc == "starting new turn (cached)"
-
-    def test_interrupt_turn_preserves_idle_clock(self):
-        """interrupt_depth=1: clock preserved so accumulated stuck-turn
-        idle time is not discarded by an interrupt-recursive re-entry (#15654)."""
-        from gateway.run import GatewayRunner
-
-        agent = self._fake_agent(stale_seconds=1200.0)
-        old_ts = agent._last_activity_ts
-
-        GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=1)
-
-        assert agent._last_activity_ts == old_ts, (
-            "_last_activity_ts must not be reset on interrupt-recursive turns "
-            "(interrupt_depth>0) — the watchdog needs the accumulated idle time"
-        )
-
-    def test_interrupt_turn_preserves_desc(self):
-        """interrupt_depth=1: desc preserved — it is semantically paired with ts."""
-        from gateway.run import GatewayRunner
-
-        agent = self._fake_agent(stale_seconds=1200.0)
-
-        GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=1)
-
-        assert agent._last_activity_desc == "previous turn activity", (
-            "_last_activity_desc must not change on interrupt-recursive turns; "
-            "it describes the activity *at* _last_activity_ts"
-        )
-
-    def test_deep_interrupt_recursion_preserves_idle_clock(self):
-        """interrupt_depth=MAX-1: clock still preserved at any non-zero depth."""
-        from gateway.run import GatewayRunner
-
-        agent = self._fake_agent(stale_seconds=600.0)
-        old_ts = agent._last_activity_ts
-
-        GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=4)
-
-        assert agent._last_activity_ts == old_ts
-
-    def test_api_call_count_reset_regardless_of_depth(self):
-        """_api_call_count is always reset to 0 for the new turn, at any depth."""
-        from gateway.run import GatewayRunner
-
-        agent_fresh = self._fake_agent()
-        agent_interrupted = self._fake_agent()
-
-        with patch("gateway.run.time") as mock_time:
-            mock_time.time.return_value = _FAKE_NOW
-            GatewayRunner._init_cached_agent_for_turn(agent_fresh, interrupt_depth=0)
-        GatewayRunner._init_cached_agent_for_turn(agent_interrupted, interrupt_depth=1)
-
-        assert agent_fresh._api_call_count == 0
-        assert agent_interrupted._api_call_count == 0
-
-    def test_watchdog_accumulation_across_recursive_turns(self):
-        """Scenario: stuck turn + user interrupt → recursive turn.
-
-        The idle time seen by the watchdog must reflect the full stuck
-        duration, not restart from zero on the recursive re-entry.
-        """
-        from gateway.run import GatewayRunner
-
-        STUCK_FOR = 1750.0
-        agent = self._fake_agent(stale_seconds=STUCK_FOR)
-
-        # Simulate: user sees "Still working..." and sends another message.
-        # That triggers an interrupt → _run_agent recurses at depth=1.
-        GatewayRunner._init_cached_agent_for_turn(agent, interrupt_depth=1)
-
-        # Watchdog sees time.time() - _last_activity_ts ≥ STUCK_FOR.
-        idle_secs = _FAKE_NOW - agent._last_activity_ts
-        assert idle_secs >= STUCK_FOR - 1.0, (
-            f"Watchdog would see {idle_secs:.0f}s idle, expected ~{STUCK_FOR}s. "
-            "Inactivity timeout could not fire for a stuck interrupted turn."
-        )
+        agent = AIAgent(enabled_toolsets=[], skip_memory=True)
+        agent.session_api_calls = 17
+        with patch("run_agent.time") as clock:
+            clock.monotonic.return_value = 100.0
+            agent._touch_activity("Codex turn")
+            for depth in (1, 4):
+                clock.monotonic.return_value = 1850.0
+                GatewayRunner._init_cached_agent_for_turn(agent, depth)
+                summary = agent.get_activity_summary()
+                assert summary["seconds_since_activity"] == 1750
+                assert summary["last_activity_desc"] == "Codex turn"
+                assert summary["api_call_count"] == 0
+            clock.monotonic.return_value = 1900.0
+            assert agent.get_activity_summary()["seconds_since_activity"] == 1800
+            assert agent.session_api_calls == 17
+        agent.close()
 
 
 class TestAgentConfigSignatureUserId:

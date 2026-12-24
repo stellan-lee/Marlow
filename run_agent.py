@@ -247,6 +247,8 @@ class AIAgent:
         self._stream_scrubber = StreamingContextScrubber()
         self._activity_ts = time.monotonic()
         self._activity_description = "idle"
+        self._turn_api_calls = 0
+        self._active_business_tool = None
         self._turn_lock = threading.Lock()
         self._business_threads = set()
         self._business_threads_lock = threading.RLock()
@@ -383,13 +385,23 @@ class AIAgent:
         return [t["function"] for t in self.tools]
 
     def _dispatch_business_tool(self, name, args):
+        # The Codex bridge serializes business calls. Protocol events may
+        # arrive while a tool runs, so keep its name separate from activity.
+        self._active_business_tool = name
+        self._touch_activity("business tool: " + name)
+        try:
+            return self._execute_business_tool(name, args)
+        finally:
+            self._active_business_tool = None
+            self._touch_activity("business tool finished")
+
+    def _execute_business_tool(self, name, args):
         if self._interrupt_requested or self._closed:
             raise PermissionError("Turn cancelled")
         if self._business_uncertain and self._tool_can_write(name, args):
             raise PermissionError(
                 "A prior business operation needs verification; further writes are blocked"
             )
-        self._touch_activity("business tool: " + name)
         with self._profile_context():
             if name == "vision_analyze":
                 raw = str(args.get("image_url") or "")
@@ -687,6 +699,7 @@ class AIAgent:
                     raise InterruptedError(
                         "Input cancelled while waiting for this conversation"
                     )
+                self._turn_api_calls = 0
                 self._stream_callback = stream_callback
                 self._stream_scrubber.reset()
                 self._tool_guardrails.reset_for_turn()
@@ -820,6 +833,7 @@ class AIAgent:
                 self._codex_session.reasoning = self.reasoning_config or {}
                 self._bridge.activate()
                 self._touch_activity("Codex turn")
+                self._turn_api_calls += 1
                 self.session_api_calls += 1
                 try:
                     turn = self._codex_session.run_turn(
@@ -1076,22 +1090,33 @@ class AIAgent:
         if self._session_db:
             self._session_db.update_session_model(self.session_id, self.model)
 
+    def prepare_cached_turn(self, *, fresh: bool):
+        """Start a new watchdog window before gateway context preparation.
+
+        Interrupt re-entry belongs to the same window. Only actual progress
+        should extend it. Session-wide usage survives both paths.
+        """
+        self._turn_api_calls = 0
+        if fresh:
+            self._touch_activity("starting new turn")
+
     def _touch_activity(self, description):
         self._activity_ts = time.monotonic()
         self._activity_description = description
 
     def get_activity_summary(self):
         idle = time.monotonic() - self._activity_ts
+        tool = self._active_business_tool
         return {
             "idle_seconds": idle,
             "seconds_since_activity": idle,
             "description": self._activity_description,
             "last_activity": self._activity_description,
             "last_activity_desc": self._activity_description,
-            "api_call_count": self.session_api_calls,
+            "api_call_count": self._turn_api_calls,
             "max_iterations": self.max_iterations,
-            "executing_tool": self._activity_description.startswith("business tool:"),
-            "current_tool": self._activity_description,
+            "executing_tool": tool is not None,
+            "current_tool": tool,
         }
 
     def get_rate_limit_state(self):

@@ -66,6 +66,78 @@ def test_no_process_or_model_request_on_initialization(profile):
     agent.close()
 
 
+@pytest.mark.parametrize("platform", ["telegram", "feishu", "teams"])
+def test_overnight_cached_turn_starts_fresh(profile, platform):
+    from gateway.run import GatewayRunner
+
+    agent = new_agent(session_id="overnight", platform=platform)
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._agent_cache_lock = threading.Lock()
+    runner._agent_cache = {"chat": (agent, "sig")}
+    try:
+        first = agent.run_conversation("first")
+        assert first["completed"]
+        agent._on_codex_event({"method": "turn/completed"})
+        agent._activity_ts -= 70816
+        assert runner._cached_agent_for_turn("chat", "sig", 0) is agent
+        agent._activity_ts -= 5  # First watchdog poll, still preparing context.
+        summary = agent.get_activity_summary()
+        assert 5 <= summary["seconds_since_activity"] < 10
+        assert summary["last_activity_desc"] != "turn/completed"
+        assert summary["current_tool"] is None
+        assert summary["api_call_count"] == 0
+        second = agent.run_conversation("second")
+        assert second["completed"]
+        assert second["codex_thread_id"] == first["codex_thread_id"]
+        assert agent.get_activity_summary()["api_call_count"] == 1
+        assert agent.session_api_calls == 2
+        assert sum(r["method"] == "turn/start" for r in events(profile)) == 2
+        agent._activity_ts -= 3601
+        released = threading.Event()
+
+        def release(cached):
+            cached.release_clients()
+            released.set()
+
+        runner._release_evicted_agent_soft = release
+        assert runner._sweep_idle_cached_agents() == 1
+        assert released.wait(3)
+        assert "chat" not in runner._agent_cache
+    finally:
+        agent.close()
+
+    resumed = new_agent(session_id="overnight", platform=platform)
+    try:
+        third = resumed.run_conversation("third")
+        assert third["completed"]
+        assert third["codex_thread_id"] == first["codex_thread_id"]
+        assert sum(r["method"] == "turn/start" for r in events(profile)) == 3
+    finally:
+        resumed.close()
+
+
+def test_tool_status_only_while_dispatching(profile, monkeypatch):
+    agent = new_agent()
+    try:
+        agent._on_codex_event({"method": "turn/completed"})
+        assert agent.get_activity_summary()["current_tool"] is None
+
+        def search(args):
+            agent._on_codex_event({"method": "thread/tokenUsage/updated"})
+            summary = agent.get_activity_summary()
+            assert summary["current_tool"] == "session_search"
+            assert summary["executing_tool"]
+            raise ValueError("fixture failure")
+
+        monkeypatch.setattr(agent, "_search_history", search)
+        with pytest.raises(ValueError, match="fixture failure"):
+            agent._dispatch_business_tool("session_search", {})
+        assert agent.get_activity_summary()["current_tool"] is None
+        assert not agent.get_activity_summary()["executing_tool"]
+    finally:
+        agent.close()
+
+
 def test_gateway_owner_must_have_configured_route_and_host_grant(profile):
     from agent.codex_execution import allowed_path
     from agent.memory_workspace import LOCAL_OWNER, memory_directory
