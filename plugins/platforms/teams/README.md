@@ -58,13 +58,23 @@ owner-only files. Use a private profile on a trusted host. Delete the
 corresponding cache while stopped and revoke consent to disconnect. Unset
 the client ID to disable all group backfill.
 
-When mentioned, the gateway reads the triggering message and up to 30 preceding
+When mentioned, the gateway reads the triggering message and up to six preceding
 messages from that chat, with one additional same-chat lookup for an older
 quote. It passes a bounded text excerpt to the model as channel context, which
 may be retained in normal session history. Inform chat participants before
 enabling. Missing credentials or a Graph error leave the question usable with
 an unavailable marker. No bot token or other person's credentials are tried.
 DMs, slash commands and standard channel threads keep their existing behavior.
+
+The read-only `teams_chat_history` tool lets the model continue before the
+preview. The `teams-chat-context` skill explains when to use it. If you maintain
+an explicit `platform_toolsets.teams` list, include `teams_chat_history` and
+`skills` there. Calls with no filter walk backward, returning 12 messages by
+default (1–30). A literal `query` scans up to 50 earlier messages per call.
+Each normalized query has independent progress. The agent can stop early or
+continue for up to eight calls per mention, with a 9,000-character page budget.
+The tool accepts no identity, chat ID, timestamp or URL. It is unavailable
+outside the original authenticated group turn or after a failed preview.
 
 For a synthetic design review replay, run
 `PYTHONPATH=. python tests/teams/test_chat_context.py` and repeat with

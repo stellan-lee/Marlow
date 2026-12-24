@@ -47,7 +47,7 @@ class ChatTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(data["recent"]), 2)
         self.assertNotIn("FUTURE", ctx.render(data))
         self.assertTrue(get.await_args.args[0].endswith("/19%3Ademo%40thread.v2/messages/1"))
-        self.assertEqual(get.await_args_list[1].kwargs["params"]["$top"], 30)
+        self.assertEqual(get.await_args_list[1].kwargs["params"]["$top"], ctx.PREVIEW)
         source = SimpleNamespace(chat_type="group", chat_id='["t","b","19:demo@thread.v2"]',
                                  user_id=ACTOR)
         event = Event(source)

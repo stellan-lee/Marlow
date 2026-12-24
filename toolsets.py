@@ -152,6 +152,12 @@ TOOLSETS = {
         "includes": []
     },
     
+    "teams_chat_history": {
+        "description": "Earlier messages from the current Teams group mention",
+        "tools": ["teams_chat_history"],
+        "includes": [],
+    },
+
     "session_search": {
         "description": "Search and recall past conversations with summarization",
         "tools": ["session_search"],
