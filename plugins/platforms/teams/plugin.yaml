@@ -31,3 +31,7 @@ optional_env:
     description: "Enable best-effort Microsoft Teams acknowledgement reactions"
     prompt: "Enable Teams acknowledgement reactions? (true/false)"
     password: false
+  - name: TEAMS_CHAT_DELEGATED_CLIENT_ID
+    description: "Opt in to per-user delegated group chat context with a public client ID"
+    prompt: "Teams delegated chat client ID (optional)"
+    password: false
