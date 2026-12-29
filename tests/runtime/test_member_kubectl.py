@@ -1,19 +1,13 @@
-"""The host launch, responses and administrator are entirely simulated."""
-import asyncio
+"""Host calls use simulated responses or a loopback test server."""
 import json
-import shlex
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
 from agent import codex_environment, codex_execution, member_kubectl as kube, member_tasks
-from gateway.group_approval import group_turn
-from gateway.platforms.telegram import _format_terminal_action_intent_html
-from tests.gateway.test_group_approval import Runner
-from tools import approval
 
 
 REQUEST = ("kubectl create certificate app-cert -n apps --dns-name app.example.org "
@@ -43,58 +37,25 @@ def host(tmp_path, monkeypatch):
     return NS(agent=agent, binary=binary, config=config, proc=proc, env=env, notice=notice)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("choice", ["once", "deny"])
-async def test_review_exact_host_create(host, choice, monkeypatch):
-    monkeypatch.setattr("agent.shared_access.enabled", lambda profile: True)
-    reviews = []
-
-    async def send(**kwargs):
-        assert host.proc.call_count == 1
-        assert "--ignore-not-found" in host.proc.call_args.args[0]
-        intent = kwargs["action_intent"]
-        review = intent["parameters"]["command"]
-        reviews.append(review)
-        argv, manifest = review.split("\nstdin:\n")
-        assert "--context target" in argv
-        assert "private-value" not in review
-        card = _format_terminal_action_intent_html(
-            title="Review", action_intent=intent, description=kwargs["description"])
-        assert "app-tls" in card and "app.example.org" in card and "target" in card
-        claim = json.loads(manifest)
-        assert claim["metadata"] == {"namespace": "apps", "name": "app-cert"}
-        assert claim["spec"] == {"dnsNames": ["app.example.org"], "secretName": "app-tls",
-                                 "issuerRef": {"kind": "ClusterIssuer", "name": "ca"}}
-        claim["metadata"]["annotations"] = {"hidden": "private-value"}
-        claim["metadata"].update(uid="ours", generation=1, resourceVersion="10")
-        host.proc.side_effect = [_response(None), _response(claim), _response(claim)]
-        assert approval.resolve_gateway_approval(
-            kwargs["session_key"], choice, request_id=kwargs["request_id"]) == 1
-        return NS(success=True)
-
-    runner = Runner(NS(send_exec_approval=AsyncMock(side_effect=send)))
-    loop = asyncio.get_running_loop()
-
-    def perform():
-        with group_turn(NS(_message_handler=runner.handle), "member", "group", loop):
-            return kube.execute_kubectl(host.agent, REQUEST)
-
-    if choice == "deny":
-        with pytest.raises(PermissionError):
-            await asyncio.to_thread(perform)
-        assert host.proc.call_count == 1
-        assert not host.agent._dispatched_write
-    else:
-        result = await asyncio.to_thread(perform)
-        assert result["exitCode"] == 0 and "private-value" not in str(result)
-        assert "app-tls" in result["stdout"]
-        assert host.agent._dispatched_write
-        argv, manifest = reviews[0].split("\nstdin:\n")
-        assert host.proc.call_count == 4
-        call = host.proc.call_args_list[2]
-        assert call.args[0] == shlex.split(argv) and call.kwargs["input"] == manifest
-        assert "--ignore-not-found" in host.proc.call_args.args[0]
-    assert len(reviews) == 1
+def test_direct_host_create_checks_target_and_manifest(host, monkeypatch):
+    review = Mock(side_effect=AssertionError("unexpected approval"))
+    monkeypatch.setattr(codex_execution, "approve_operation", review)
+    cert = _cert()
+    cert["metadata"]["annotations"] = {"hidden": "private-value"}
+    host.proc.side_effect = list(map(_response, [None, None, cert, cert]))
+    result = kube.execute_kubectl(host.agent, REQUEST)
+    assert result["exitCode"] == 0 and "private-value" not in str(result)
+    assert "app-tls" in result["stdout"]
+    assert host.agent._dispatched_write
+    assert host.proc.call_count == 4
+    call = host.proc.call_args_list[2]
+    assert call.args[0] == kube._target(host.env)[0] + ["create", "-f", "-", "-n", "apps", "-o", "json"]
+    claim = json.loads(call.kwargs["input"])
+    assert claim["metadata"] == {"namespace": "apps", "name": "app-cert"}
+    assert claim["spec"] == {"dnsNames": ["app.example.org"], "secretName": "app-tls",
+                             "issuerRef": {"kind": "ClusterIssuer", "name": "ca"}}
+    assert "--ignore-not-found" in host.proc.call_args.args[0]
+    review.assert_not_called()
 
 
 @pytest.mark.parametrize("command", [
@@ -107,7 +68,7 @@ async def test_review_exact_host_create(host, choice, monkeypatch):
     REQUEST.replace("app.example.org", "--help"), REQUEST + " --issuer alt",
     REQUEST.replace("ClusterIssuer", "ArbitraryKind"), REQUEST.replace(" -n apps", ""),
 ])
-def test_invalid_request_before_approval(host, monkeypatch, command):
+def test_invalid_host_request_is_rejected(host, monkeypatch, command):
     review = Mock()
     monkeypatch.setattr(codex_execution, "approve_operation", review)
     with pytest.raises(PermissionError):
@@ -118,7 +79,7 @@ def test_invalid_request_before_approval(host, monkeypatch, command):
 
 @pytest.mark.parametrize("change", ["context", "credentials", "binary", "cancel"])
 def test_never_run_after_target_change_or_cancel(host, change, monkeypatch):
-    def approve(*_):
+    def first_lookup(*args, **kwargs):
         if change == "context":
             host.config.write_text("current-context: other")
         elif change == "credentials":
@@ -127,7 +88,8 @@ def test_never_run_after_target_change_or_cancel(host, change, monkeypatch):
             host.binary.write_text("replacement")
         else:
             host.agent._interrupt_requested = True
-    monkeypatch.setattr(codex_execution, "approve_operation", approve)
+        return _response(None)
+    host.proc.side_effect = first_lookup
     assert kube.execute_kubectl(host.agent, REQUEST)["exitCode"] == 1
     host.notice.assert_called_once()
     assert host.proc.call_count == 1
@@ -228,13 +190,13 @@ def test_pending_then_denied_compensates_once(host, monkeypatch):
     ]))
     assert kube.execute_kubectl(host.agent, REQUEST)["exitCode"] == 0
     assert kube.execute_kubectl(host.agent, REQUEST)["alreadyExists"]
-    review.assert_called_once()
+    review.assert_not_called()
     host.notice.assert_not_called()
     later = NS(**vars(host.agent))
     assert kube.execute_kubectl(later, QUERY)["exitCode"] == 1
     assert "已撤销" in later._member_notice
     kube.execute_kubectl(later, QUERY)
-    review.assert_called_once()
+    review.assert_not_called()
     host.notice.assert_called_once()
     deletes = [c for c in host.proc.call_args_list if "delete" in c.args[0]]
     assert len(deletes) == 1
@@ -274,7 +236,7 @@ def test_existing_resource_never_changed(host, monkeypatch, exists_before):
     monkeypatch.setattr(codex_execution, "approve_operation", review)
     host.proc.side_effect = ([_response(None)] if not exists_before else []) + [_response(_cert(True))]
     kube.execute_kubectl(host.agent, REQUEST)
-    assert review.call_count == int(not exists_before)
+    review.assert_not_called()
     assert all("get" in call.args[0] for call in host.proc.call_args_list)
     assert not host.agent._dispatched_write
 
@@ -365,7 +327,7 @@ def test_bounded_follow_up(host, monkeypatch, final):
     responses += [{"kind": "Status"}, None] if final == "denied" else [later, later]
     host.proc.side_effect = list(map(_response, responses))
     result = kube.execute_kubectl(host.agent, REQUEST)
-    review.assert_called_once()
+    review.assert_not_called()
     if final in ("pending", "transient"):
         assert sleep.call_count == 3
         assert result["pending"] is True

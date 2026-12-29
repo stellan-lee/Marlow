@@ -37,7 +37,7 @@ def require_member_context(agent):
     task_scope(agent)
     if (is_super_admin_context() or not enabled(agent.profile)
             or agent._closed or agent._interrupt_requested):
-        raise PermissionError("Member actions need an active administrator approval route")
+        raise PermissionError("Member actions require an active shared conversation")
 
 
 def approve_operation(agent, name, args, *, always=False):
@@ -47,40 +47,24 @@ def approve_operation(agent, name, args, *, always=False):
     )
     from tools.action_intent import build_action_intent
 
-    member = getattr(agent, "_shared_member", False) is True
-    if not member and not always and not is_admin_action_approval_enabled():
+    if not always and not is_admin_action_approval_enabled():
         return
     intent = build_action_intent(
         tool_name=name,
         args=args,
         builder={
-            "action_type": "terminal.execute" if member else "runtime.execution",
-            "operation": args.get("task", name) if member else name,
-            "target": (args.get("target") if member else None) or args.get("path")
-            or args.get("workdir") or agent.session_cwd,
+            "action_type": "runtime.execution",
+            "operation": name,
+            "target": args.get("path") or args.get("workdir") or agent.session_cwd,
             "reason": args.get("purpose")
             or "Execute this exact operation in the authorized workspace",
-            "impact": (args.get("rollback") if member else None)
-            or "May change files or run a command within explicit runtime grants",
+            "impact": "May change files or run a command within explicit runtime grants",
         },
     )
     from gateway.turn_context import get_current_turn
 
-    if member:
-        require_member_context(agent)
-        if intent.parameters != args or len(json.dumps(intent.to_dict(), ensure_ascii=False)) > 2400:
-            agent._member_notice = "操作内容过长或包含敏感信息，未提交审批。"
-            raise PermissionError("This exact operation cannot be submitted for administrator approval")
     if get_current_turn() is not None:
         decision = request_action_intent_approval(intent)
-        if member and (decision.get("approved") is not True or not decision.get("request_id")
-                       or decision.get("decision") != "approved"
-                       or decision.get("action_intent") != intent.to_dict()):
-            agent._member_notice = {
-                "declined": "管理员未同意，本次操作未执行。",
-                "timeout": "管理员审批已超时，本次操作未执行。",
-            }.get(decision.get("decision"), "未能取得管理员审批，本次操作未执行。")
-            raise PermissionError(agent._member_notice)
         if decision.get("approved") is not True:
             raise PermissionError(decision.get("message") or "Approval denied")
     else:
@@ -103,23 +87,20 @@ def approve_operation(agent, name, args, *, always=False):
 def execute(agent, name, args):
     member = getattr(agent, "_shared_member", False) is True
     if member:
-        if (name != "terminal" or "command" not in args
-                or set(args) - {"command", "purpose", "next_commands", "task_id"}
-                or agent.environment.unrestricted_execution):
-            raise PermissionError("Team operations require exact, scoped approval")
+        if name != "terminal" or set(args) != {"command"} or agent.environment.unrestricted_execution:
+            raise PermissionError("Members can only submit a command in their scoped workspace")
         command = args["command"]
         if (not isinstance(command, str) or len(command) > 1000 or not command.isprintable()
                 or agent.environment.redact(command) != command):
-            raise PermissionError("Supply a single reviewable command without credentials")
+            raise PermissionError("Supply a single command without credentials")
         if getattr(agent, "_member_notice", None):
             raise PermissionError("The previous operation was stopped. Do not retry.")
         require_member_context(agent)
-        if "kubectl" in command:
-            from agent.member_kubectl import execute_kubectl
+        if command.split(maxsplit=1)[:1] == ["kubectl"]:
+            from agent.member_kubectl import execute_kubectl, supports_host_command
 
-            if args.get("next_commands") or args.get("task_id"):
-                raise PermissionError("Certificate tasks manage their own lifecycle")
-            return execute_kubectl(agent, command)
+            if supports_host_command(command):
+                return execute_kubectl(agent, command)
     unrestricted = agent.environment.unrestricted_execution and name in {
         "terminal", "read_file", "write_file", "patch", "search_files",
     }
@@ -141,12 +122,6 @@ def execute(agent, name, args):
                 timeout=min(max(float(args.get("timeout") or 60), 1), agent.turn_timeout),
             )
 
-        if member:
-            from agent.member_reads import read_argv
-
-            argv = read_argv(command)
-            if argv and not args.get("task_id") and not args.get("next_commands"):
-                return launch(argv)
         if not unrestricted:
             from tools.approval import (
                 detect_hardline_command,
@@ -158,14 +133,16 @@ def execute(agent, name, args):
             sudo, sudo_reason = _check_sudo_stdin_guard(command)
             if hardline or sudo:
                 raise PermissionError(reason or sudo_reason)
-            dangerous, _, _ = detect_dangerous_command(command)
             from tools.tirith_security import check_command_security
 
             security = check_command_security(command)
             if member:
-                from agent.member_tasks import execute_step
+                from agent.member_tasks import execute_command
 
-                return execute_step(agent, args, str(cwd), launch)
+                if security.get("action") == "block":
+                    raise PermissionError("Command blocked by terminal security policy")
+                return execute_command(agent, command, launch)
+            dangerous, _, _ = detect_dangerous_command(command)
             terminal_config = agent.config.get("terminal") or {}
             requires_review = (
                 dangerous

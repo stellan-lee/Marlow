@@ -2180,7 +2180,7 @@ class GatewayRunner:
                 and not self._is_super_admin_source(source)
                 and command not in {"help", "start", "new", "reset", "stop", "status",
                                     "cancel", "whoami", "usage", "compact", "access"}):
-            return "这项管理操作需要管理员。你可以直接描述要做的事，需要执行时我会申请审批。"
+            return "这项管理操作需要管理员。你可以直接描述要在会话工作区执行的任务。"
         if command not in _GUEST_PRIVATE_SESSION_COMMANDS and command != "steer":
             return None
         if self._guest_workspace_scope(source) is None:

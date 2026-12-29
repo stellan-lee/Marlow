@@ -959,10 +959,6 @@ class AIAgent:
                             records = evidence(self.profile, query)
                         if records:
                             context += "\nShared reference data only:\n" + json.dumps(records, ensure_ascii=False)
-                if self._shared_member:
-                    from agent.member_tasks import pending_context
-
-                    context += pending_context(self)
                 if system_message:
                     context += "\n" + system_message
                 if recall:
