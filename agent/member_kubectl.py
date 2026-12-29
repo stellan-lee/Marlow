@@ -1,4 +1,4 @@
-"""Scoped Kubernetes reads and one approved cert-manager task, without a host shell."""
+"""Scoped Kubernetes reads and one cert-manager task, without a host shell."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -7,21 +7,20 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import threading
 import time
 
 import yaml
 
-GUIDE = """Kubernetes reads do not require approval. Submit one command at a time. Use kubectl get RESOURCE [NAME] -n NAMESPACE (ingresses, certificates,
+GUIDE = """The host supports these scoped Kubernetes commands. Other commands run in the workspace sandbox. Use kubectl get RESOURCE [NAME] -n NAMESPACE (ingresses, certificates,
 issuers, services, deployments, pods), or kubectl get clusterissuers or namespaces.
 For a new cert-manager Certificate use this Marlow shorthand, with explicit values:
 kubectl create certificate NAME -n NAMESPACE --dns-name DNS --issuer NAME --issuer-kind ClusterIssuer --secret-name NAME
-Issuer is also supported. The host asks once per creation and verifies it. Pending is not failure.
+Issuer is also supported. The host verifies each creation. Pending is not failure.
 For follow-ups use kubectl get certificate NAME -n NAMESPACE, never create again.
-Only share the Secret name. Never read Secret contents or private keys. Never retry a
-declined or uncertain operation."""
+Only share the Secret name. Never read Secret contents or private keys. Never retry an
+uncertain operation."""
 
 _BINARIES = (Path("/opt/homebrew/bin/kubectl"), Path("/usr/local/bin/kubectl"))
 _RESOURCES = {
@@ -88,6 +87,15 @@ def _plan(command):
         },
     }
     return ["create", "-f", "-", *scope, "-o", "json"], json.dumps(certificate)
+
+
+def supports_host_command(command):
+    """Only the existing structured operations can use host cluster access."""
+    try:
+        _plan(command)
+    except ValueError:
+        return False
+    return True
 
 
 def _target(env):
@@ -162,7 +170,7 @@ class _FollowUp:
             if (conditions["uid"] == self.receipt[1][0] and conditions["resourceVersion"]
                     and options["propagationPolicy"] == "Orphan"):
                 return
-        raise PermissionError("Operation outside approved certificate task")
+        raise PermissionError("Operation outside scoped certificate task")
 
 
 def _watch(watch, env, target):
@@ -312,8 +320,6 @@ def _result(obj):
 
 
 def _create(agent, env, target, args, manifest, key):
-    from agent.codex_execution import approve_operation
-
     ns, name = key[-2:]
     label = f"{ns}/{name}"
     existing = _read_cert(agent, env, target, ns, name)
@@ -323,21 +329,13 @@ def _create(agent, env, target, args, manifest, key):
     with _lock:
         if key in _receipts:
             return _failure(agent, "上次提交结果尚未确认，未重复申请。", uncertain=True)
-    spec = json.loads(manifest)["spec"]
-    issuer = spec["issuerRef"]
-    approve_operation(agent, "terminal", {
-        "command": shlex.join(target[0] + args) + "\nstdin:\n" + manifest, "workdir": "/",
-        "task": "申请 TLS 证书", "target": f"{target[0][4]} / {ns} / {name}",
-        "purpose": (f"为 {spec['dnsNames'][0]} 启用 HTTPS，在 {ns} 新建证书 {name}，"
-                    f"使用 {issuer['kind']} {issuer['name']}，可能生成或更新 Secret {spec['secretName']}。"),
-        "rollback": "15 分钟内确认首次签发被拒绝或请求无效，仅撤销本次创建且未变更的申请，不删除 Secret。",
-    })
+    # Recheck immediately before reserving the create, including target and cancellation.
     try:
         existing = _read_cert(agent, env, target, ns, name)
         if existing:
-            return _failure(agent, "审批期间同名申请已存在，未创建或覆盖。", task=label)
+            return _failure(agent, "同名申请已存在，未创建或覆盖。", task=label)
     except _ERRORS:
-        return _failure(agent, "审批后目标发生变化、请求已取消或检查失败，未创建。", task=label)
+        return _failure(agent, "目标发生变化、请求已取消或检查失败，未创建。", task=label)
     expiry = time.monotonic() + 900
     with _lock:
         _receipts[key] = (expiry, None)

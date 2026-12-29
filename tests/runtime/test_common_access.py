@@ -62,37 +62,46 @@ def test_member_terminal_without_admin_context_denied(member):
         member._dispatch_business_tool("terminal", {"command": "pwd", "workdir": "/"})
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("choice", ["once", "deny"])
-async def test_real_member_dispatch_approves_exactly_one_command(member, choice):
-    executed = Mock(return_value={"exitCode":0})
-    member._codex_session = NS(execute_command=executed, close=lambda: None, request_interrupt=lambda: None)
-    async def send(**kwargs):
-        assert kwargs["authorized_user_id"] == "owner" and kwargs["binary"]
-        assert kwargs["action_intent"]["parameters"]["command"] == "mkdir reports"
-        executed.assert_not_called()
-        approval.resolve_gateway_approval(kwargs["session_key"], choice,
-                                          request_id=kwargs["request_id"])
-        return NS(success=True)
-    runner = object.__new__(GatewayRunner)
-    runner._resolve_approval_delivery_route = Mock(return_value=dict(
-        adapter=NS(send_exec_approval=AsyncMock(side_effect=send)),
-        admin_routed=True, admin_platform=Platform.TELEGRAM, authorized_user_id="owner",
-        chat_id="owner", metadata={}, title="Review", binary=True))
-    adapter = NS(_message_handler=runner._handle_message)
-    loop = asyncio.get_running_loop()
-    def perform():
-        with group_turn(adapter, "user", "group", loop):
-            return member._dispatch_business_tool("terminal", {"command":"mkdir reports", "purpose":"创建报表目录"})
-    if choice == "deny":
-        with pytest.raises(PermissionError):
-            await asyncio.to_thread(perform)
-        executed.assert_not_called()
-    else:
-        assert (await asyncio.to_thread(perform))["exitCode"] == 0
-        assert executed.call_count == 1
-        assert executed.call_args.args[0] == ["/bin/sh", "-c", "mkdir reports"]
-    assert runner._resolve_approval_delivery_route.call_count == 1
+@pytest.mark.parametrize("command", [
+    "gh pr view 42 --repo example/project --json title,files,statusCheckRollup",
+    "gh pr diff 42 --repo example/project",
+    "git status", "ls", "mkdir reports", "pwd > output", "printf kubectl",
+    "kubectl rollout status deployment/app -n apps",
+])
+def test_teams_member_runs_directly_in_workspace(profile, monkeypatch, command):
+    from gateway.session import SessionSource
+    from gateway.turn_context import TurnContext, set_current_turn, reset_current_turn
+
+    source = SessionSource(platform=Platform("teams"), user_id="member",
+                           chat_id="group", chat_type="group")
+    agent = AIAgent(platform="teams", shared_member=True, chat_id="group", chat_type="group")
+    execute = Mock(return_value={"exitCode": 0})
+    agent._codex_session = NS(execute_command=execute, close=Mock(), request_interrupt=Mock())
+    review = Mock(side_effect=AssertionError("unexpected approval"))
+    monkeypatch.setattr("agent.codex_execution.approve_operation", review)
+    monkeypatch.setattr(approval, "request_action_intent_approval", review)
+    monkeypatch.setattr("tools.tirith_security.check_command_security", lambda _: {"action": "allow"})
+    key = approval.set_current_session_key("session")
+    admin = approval.set_super_admin_context(False)
+    turn = set_current_turn(TurnContext.from_source(
+        source, turn_id="test", session_key="session", session_id="test"))
+    try:
+        assert agent._dispatch_business_tool("terminal", {"command": command})["exitCode"] == 0
+        execute.assert_called_once_with(["/bin/sh", "-c", command], cwd=str(agent.session_cwd),
+                                        timeout=min(60, agent.turn_timeout))
+        assert agent._dispatched_write and not agent.environment.unrestricted_execution
+        review.assert_not_called()
+    finally:
+        reset_current_turn(turn)
+        approval.reset_super_admin_context(admin)
+        approval.reset_current_session_key(key)
+        agent.close()
+
+
+def test_member_schema_only_accepts_command():
+    params = shared_access.TERMINAL["function"]["parameters"]
+    assert set(params["properties"]) == {"command"}
+    assert params["required"] == ["command"] and not params["additionalProperties"]
 
 
 def test_non_admin_control_commands_are_not_an_execution_bypass(profile):
@@ -198,28 +207,14 @@ def test_member_tool_paths_do_not_grant_account_read_access(member):
     assert not member.environment.unrestricted_execution
 
 
-def test_approved_dispatch_reports_command_not_found_without_waiting(member, monkeypatch):
-    member.output_schema = {"type": "object"}
-    member._codex_session = NS(execute_command=Mock(return_value={"exitCode": 127}),
-                               close=Mock(), request_interrupt=Mock())
-    monkeypatch.setattr("agent.codex_execution.approve_operation", Mock())
-    with group_turn(NS(), "member", "group", None):
-        member._dispatch_business_tool("terminal", {"command": "missing-tool", "purpose": "构建报告"})
-    assert "PATH" in member._member_notice
-    member._codex_session.request_interrupt.assert_called_once()
-
-
-@pytest.mark.parametrize("decision", [
-    {"approved": True, "decision": "super_admin"},
-    {"approved": True, "decision": "approved", "request_id": "other", "action_intent": {}},
-    {"approved": False, "decision": "timeout"},
+@pytest.mark.parametrize("extra", [
+    {"workdir": "/"}, {"task_id": "obsolete"}, {"next_commands": ["touch next"]},
+    {"purpose": "old plan"}, {"background": True},
 ])
-def test_member_cannot_execute_unbound_or_expired_approval(member, monkeypatch, decision):
-    monkeypatch.setattr("tools.approval.request_action_intent_approval", lambda _: decision)
+def test_no_stale_plans_or_execution_overrides(member, extra):
     member._codex_session = NS(execute_command=Mock(), close=Mock(), request_interrupt=Mock())
     with group_turn(NS(), "member", "group", None), pytest.raises(PermissionError):
-        member._dispatch_business_tool("terminal", {"command": "mkdir reports", "purpose": "创建报表目录"})
-    assert "未执行" in member._member_notice
+        member._dispatch_business_tool("terminal", {"command": "mkdir reports", **extra})
     member._codex_session.execute_command.assert_not_called()
 
 
@@ -234,82 +229,58 @@ def test_member_kubernetes_is_never_forwarded_to_a_shell(member, monkeypatch):
     member._codex_session.execute_command.assert_not_called()
 
 
-def test_read_no_card_no_shell_and_no_write_flag(member):
-    execute = Mock(return_value={"exitCode": 0})
+@pytest.mark.parametrize("reason", ["cancel", "closed", "disabled", "session", "secret",
+                                    "hardline", "sudo", "scanner", "unrestricted"])
+def test_direct_commands_keep_execution_guards(member, monkeypatch, reason):
+    execute = Mock()
     member._codex_session = NS(execute_command=execute, close=Mock(), request_interrupt=Mock())
-    # A live authenticated turn is needed, but the administrator can be offline.
     with group_turn(NS(), "member", "group", None):
-        member._dispatch_business_tool("terminal", {"command": "pwd"})
-        assert execute.call_args.args[0] == ["/bin/pwd"]
-        assert not member._dispatched_write
+        if reason == "cancel":
+            member._interrupt_requested = True
+        elif reason == "closed":
+            member._closed = True
+        elif reason == "disabled":
+            monkeypatch.setattr(shared_access, "enabled", lambda _: False)
+        elif reason == "session":
+            monkeypatch.setattr(approval, "get_current_session_key", lambda: "different")
+        elif reason == "secret":
+            monkeypatch.setattr(type(member.environment), "redact", lambda self, text: "[redacted]")
+        elif reason == "hardline":
+            monkeypatch.setattr(approval, "detect_hardline_command", lambda _: (True, "blocked"))
+        elif reason == "sudo":
+            monkeypatch.setattr(approval, "_check_sudo_stdin_guard", lambda _: (True, "blocked"))
+        elif reason == "scanner":
+            monkeypatch.setattr("tools.tirith_security.check_command_security", lambda _: {"action": "block"})
+        else:
+            from dataclasses import replace
+            member.environment = replace(member.environment, unrestricted_execution=True)
         with pytest.raises(PermissionError):
-            member._dispatch_business_tool("terminal", {"command": "pwd > output", "purpose": "记录目录"})
-        execute.assert_called_once()
+            member._dispatch_business_tool("terminal", {"command": "ls"})
+    execute.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("end", ["ok", "failure", "expired"])
-async def test_task_cross_turn_once_and_private_failure_notice(member, end):
-    from agent import member_tasks
-    from gateway.platforms.telegram import _format_terminal_action_intent_html
-
-    process = Mock(return_value={"exitCode": 0})
-    member._codex_session = NS(execute_command=process, close=Mock(), request_interrupt=Mock())
-    cards = []
-
-    async def approve(**kwargs):
-        card = _format_terminal_action_intent_html(
-            title="Review", action_intent=kwargs["action_intent"], description=kwargs["description"])
-        assert "创建报表目录" in card and "requester=user" in card and "15 分钟" in card
-        assert "mkdir reports" in card and "touch reports/ready" in card and "失败处理" in card
-        cards.append(card)
-        approval.resolve_gateway_approval(kwargs["session_key"], "once", request_id=kwargs["request_id"])
-        return NS(success=True)
-
-    target = NS(send_exec_approval=AsyncMock(side_effect=approve), send=AsyncMock(return_value=NS(success=True)))
-    runner = object.__new__(GatewayRunner)
-    runner._resolve_approval_delivery_route = Mock(return_value=dict(
-        adapter=target, admin_routed=True, admin_platform=Platform.TELEGRAM, authorized_user_id="owner",
-        chat_id="owner", metadata={}, title="Review", binary=True))
-    adapter = NS(_message_handler=runner._handle_message)
-    loop = asyncio.get_running_loop()
-
-    def perform(args, uid="user", chat="group"):
-        with group_turn(adapter, uid, chat, loop):
-            return member._dispatch_business_tool("terminal", args)
-
-    result = await asyncio.to_thread(perform, {"command": "mkdir reports", "purpose": "创建报表目录",
-                                             "next_commands": ["touch reports/ready"]})
-    ident = result["task_id"]
-    step = {"command": "touch reports/ready", "task_id": ident}
-    with group_turn(adapter, "user", "group", loop):
-        assert ident in member_tasks.pending_context(member)
-    for args, user, chat in [(step, "other", "group"), (step, "user", "different"),
-                             (dict(step, command="touch elsewhere"), "user", "group")]:
+@pytest.mark.parametrize("failure", [127, 1, "timeout"])
+def test_command_failure_stops_followups_and_omits_raw_output(member, monkeypatch, failure):
+    monkeypatch.setattr("tools.tirith_security.check_command_security", lambda _: {"action": "allow"})
+    execute = Mock(return_value={"exitCode": failure, "stderr": "private-value"})
+    if failure == "timeout":
+        execute.side_effect = TimeoutError
+    member._codex_session = NS(execute_command=execute, close=Mock(), request_interrupt=Mock())
+    member.failure_delivery = Mock()
+    with group_turn(NS(), "member", "group", None):
+        if failure == "timeout":
+            with pytest.raises(TimeoutError):
+                member._dispatch_business_tool("terminal", {"command": "missing-tool"})
+        else:
+            result = member._dispatch_business_tool("terminal", {"command": "missing-tool"})
+            assert result["success"] is False
         with pytest.raises(PermissionError):
-            await asyncio.to_thread(perform, args, user, chat)
-    if end == "expired":
-        from dataclasses import replace
-        member_tasks._plans[ident] = replace(member_tasks._plans[ident], expires=0)
-        with pytest.raises(PermissionError):
-            await asyncio.to_thread(perform, step)
-        process.assert_called_once()
-    else:
-        if end == "failure":
-            process.return_value = {"exitCode": 2, "stderr": "sensitive raw output"}
-        await asyncio.to_thread(perform, step)
-        assert process.call_count == 2
-        with pytest.raises(PermissionError):
-            await asyncio.to_thread(perform, step)
-        assert process.call_count == 2
-    if end == "failure":
-        target.send.assert_awaited_once()
-        msg = target.send.await_args.kwargs
-        assert msg["chat_id"] == "owner" and "未自动回滚" in msg["content"]
-        assert "sensitive raw output" not in msg["content"]
-    else:
-        target.send.assert_not_awaited()
-    assert len(cards) == 1
+            member._dispatch_business_tool("terminal", {"command": "touch next"})
+    assert "private-value" not in str(member.failure_delivery.call_args)
+    member.failure_delivery.assert_called_once()
+    if failure == 127:
+        assert "PATH" in member._member_notice
+    execute.assert_called_once()
 
 
 @pytest.mark.asyncio
